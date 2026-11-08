@@ -123,7 +123,15 @@ class ForecastStop:
 
 # -- replay ------------------------------------------------------------------
 
-def replay(traj, budget: int, rule, protocol) -> Outcome:
+def replay(traj, budget: int, rule, protocol, answer_mode: str = "natural") -> Outcome:
+    """answer_mode: what a trace that closes </think> by itself answers with.
+
+    natural  its own written answer when it fits the budget, else the short answer;
+    short    always the one-line answer forced right after its </think> (the "end"
+             probe), graded exactly like every forced stop.
+    """
+    if answer_mode not in ("natural", "short"):
+        raise ValueError("answer_mode must be 'natural' or 'short'")
     chunk, reserve = protocol.chunk, protocol.answer_reserve
     limit = budget - reserve
     if budget % chunk or limit <= 0 or budget > protocol.max_think_tokens:
@@ -153,7 +161,7 @@ def replay(traj, budget: int, rule, protocol) -> Outcome:
 
     if traj.ended:                             # the model closed </think> before the next point
         e = traj.think_len
-        if (traj.answer_ids is not None and traj.answer_finish_reason == "stop"
+        if (answer_mode == "natural" and traj.answer_ids is not None and traj.answer_finish_reason == "stop"
                 and traj.answer_correct is not None and e + paid + len(traj.answer_ids) <= budget):
             return Outcome(float(traj.answer_correct), e + paid + len(traj.answer_ids), e, "natural", paid)
         end = traj.end_probe()

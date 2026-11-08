@@ -82,20 +82,22 @@ def restart_from_state(backend, state, budget: int, action_tokens: int, seed: in
     return results
 
 
-def fresh_outcome(traj, budget: int, protocol, finish: str = "forced"):
+def fresh_outcome(traj, budget: int, protocol, finish: str = "forced", answer_mode: str = "natural"):
     """Outcome of a trace given `budget` tokens of its own.
 
-    forced  : think until the model stops or the budget forces a short answer;
+    forced  : think until the model stops or the budget forces a short answer
+              (answer_mode as in policy.replay);
     natural : the team's Single/Continue-v2 rule -- no forced answer, abstain if cut off.
     """
     if finish == "forced":
-        return replay(traj, budget, NeverStop(), protocol)
+        return replay(traj, budget, NeverStop(), protocol, answer_mode)
     if finish == "natural":
         return single_natural(traj, budget)
     raise ValueError("finish must be 'forced' or 'natural'")
 
 
-def restart_value_rows(trajs, protocol, budgets=None, finish: str = "forced") -> list[dict]:
+def restart_value_rows(trajs, protocol, budgets=None, finish: str = "forced",
+                       answer_mode: str = "natural") -> list[dict]:
     """Q(s, Restart) and Q(s, Continue) for every state, from stored trajectories only."""
     budgets = tuple(budgets or protocol.budgets)
     rows = []
@@ -107,10 +109,10 @@ def restart_value_rows(trajs, protocol, budgets=None, finish: str = "forced") ->
             for B in budgets:
                 if B > protocol.max_think_tokens:
                     continue
-                q_continue = fresh_outcome(t, B, protocol, finish).correct
+                q_continue = fresh_outcome(t, B, protocol, finish, answer_mode).correct
                 for p in decision_positions(t, protocol, limit=B - protocol.answer_reserve - 1):
                     fresh_budget = B - p
-                    q_restart = sum(fresh_outcome(o, fresh_budget, protocol, finish).correct
+                    q_restart = sum(fresh_outcome(o, fresh_budget, protocol, finish, answer_mode).correct
                                     for o in others) / len(others)
                     feats = dict(zip(FEATURE_NAMES, online_features(t, p, protocol, use_probes=True)))
                     rows.append({
