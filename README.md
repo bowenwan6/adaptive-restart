@@ -102,6 +102,16 @@ scripts/11_pat_test.sh                    # MATH-500 indices 10-109 (team slice)
 scripts/40_evaluate.sh                    # CPU: forecaster, Pareto table, Restart tables
 ```
 
+`evaluate` takes several dev runs (`--dev A.jsonl B.jsonl`). By default,
+`--answer-mode short` grades a trace that closed `</think>` itself by the
+one-line answer forced right after it, exactly like every forced stop.
+`--answer-mode natural` uses its own written answer instead. The team scorer
+(v4) misreads many of Qwen3-14B's written answers; see
+muyun-yang/self-consistency#1.
+
+`scripts/radix/` holds the scripts that ran the 2026-11-08 queue on a RADIX
+H200 node: environment setup, one step per call, and a deadline-aware queue.
+
 Re-running a collection command resumes it. A changed protocol, code version,
 problem list or engine is refused, so use a new `--output` instead.
 
@@ -138,17 +148,23 @@ results = restart_from_state(backend, state, budget=2048, action_tokens=512, see
 - `Result.output_ids` is the **new trace only**; the discarded prefix is in
   `events[0]`. So `charged_tokens == len(prefix) + len(output_ids)`.
 
-## Status (2026-11-07)
+## Status (2026-11-08)
 
-- **Done and tested on CPU (43 tests):**
+- **Tested on CPU (44 tests):**
   - protocol and data loading, checked against the pinned MATH-500 file and
     Muyun's archived problem IDs;
   - PAT collection logic;
   - features, forecaster, replay accounting;
   - Restart, both versions;
   - the command-line entry points end to end.
-- **Written but not yet run:** `VLLMEngine`. It needs a GPU; the smoke
-  checklist covers it.
+- **First GPU run (2026-11-08, RADIX 1× H200, vLLM 0.33.0, Qwen3-14B
+  `40c069824f42`):**
+  - collected dev 300×4 and MATH-500 10–109 ×4, at about 3,500 tok/s with
+    a 99% prefix-cache hit rate;
+  - the smoke checklist passed, and prompt IDs match budget_forcing's 5/5.
+  - Evaluation summaries and the Pareto figure are in
+    `results/eval_v1_short/` (logistic) and `results/eval_v1_short_mlp32/`.
+    The per-state Restart CSVs and the raw runs stay out of git.
 - **Not built yet:**
   - hidden-state (penultimate-layer) features, which bring this closer to
     Re-FORC;

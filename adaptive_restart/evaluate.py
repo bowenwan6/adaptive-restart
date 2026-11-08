@@ -48,7 +48,8 @@ def _protocol_for(path: Path, explicit: Path | None) -> Protocol:
     return Protocol.from_json(source)
 
 
-def pareto_rows(test_trajs, protocol: Protocol, model, lambdas, confidences) -> list[dict]:
+def pareto_rows(test_trajs, protocol: Protocol, model, lambdas, confidences,
+                answer_mode: str = "short") -> list[dict]:
     groups = group_by_uid(test_trajs)
     rules = [("fixed", None, NeverStop()), ("oracle", None, OracleStop())]
     rules += [("confidence", c, ConfidenceStop(protocol, min_prob=c)) for c in confidences]
@@ -56,7 +57,7 @@ def pareto_rows(test_trajs, protocol: Protocol, model, lambdas, confidences) -> 
     rows = []
     for budget in protocol.budgets:
         entries = [("single_natural", None, lambda t, b=budget: single_natural(t, b))]
-        entries += [(name, param, lambda t, b=budget, r=rule: replay(t, b, r, protocol))
+        entries += [(name, param, lambda t, b=budget, r=rule: replay(t, b, r, protocol, answer_mode))
                     for name, param, rule in rules]
         for name, param, run in entries:
             outcomes = {uid: [run(t) for t in trajs] for uid, trajs in groups.items()}
@@ -70,21 +71,24 @@ def pareto_rows(test_trajs, protocol: Protocol, model, lambdas, confidences) -> 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Train forecaster, replay rules, Restart tables")
-    parser.add_argument("--dev", type=Path, required=True, help="graded dev trajectories")
+    parser.add_argument("--dev", type=Path, nargs="+", required=True, help="graded dev trajectories (one or more runs)")
     parser.add_argument("--test", type=Path, required=True, help="graded test trajectories")
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--protocol", type=Path, help="default: manifest.json next to --dev")
+    parser.add_argument("--protocol", type=Path, help="default: manifest.json next to the first --dev")
     parser.add_argument("--hidden", type=int, default=0, help="0 = logistic, >0 = MLP width")
     parser.add_argument("--folds", type=int, default=5)
     parser.add_argument("--lambdas", default="0,1e-5,3e-5,1e-4,3e-4,1e-3")
     parser.add_argument("--confidences", default="0.5,0.7,0.8,0.9,0.95")
+    parser.add_argument("--answer-mode", choices=["short", "natural"], default="short",
+                        help="answer of a trace that closes </think> itself (see policy.replay)")
     args = parser.parse_args(argv)
 
-    protocol = _protocol_for(args.dev, args.protocol)
-    test_protocol = _protocol_for(args.test, None) if (args.test.parent / "manifest.json").exists() else protocol
-    if test_protocol.hash() != protocol.hash():
-        raise SystemExit("dev and test runs used different protocols")
-    dev, test = read_jsonl(args.dev), read_jsonl(args.test)
+    protocol = _protocol_for(args.dev[0], args.protocol)
+    for path in [*args.dev[1:], args.test]:
+        if (path.parent / "manifest.json").exists() and _protocol_for(path, None).hash() != protocol.hash():
+            raise SystemExit(f"{path} used a different protocol")
+    dev = [t for path in args.dev for t in read_jsonl(path)]
+    test = read_jsonl(args.test)
     args.out.mkdir(parents=True, exist_ok=True)
 
     X, Y, M, groups, _ = build_examples(dev, protocol)
@@ -93,19 +97,21 @@ def main(argv=None) -> int:
     model.save(args.out / "forecaster.json")
     (args.out / "cv_metrics.json").write_text(json.dumps(cv, indent=2), encoding="utf-8")
 
-    rows = pareto_rows(test, protocol, model, _floats(args.lambdas), _floats(args.confidences))
+    rows = pareto_rows(test, protocol, model, _floats(args.lambdas), _floats(args.confidences),
+                       args.answer_mode)
     _write_csv(args.out / "pareto.csv", rows)
 
     restart = {}
     for finish in ("forced", "natural"):
-        values = restart_value_rows(test, protocol, finish=finish)
+        values = restart_value_rows(test, protocol, finish=finish, answer_mode=args.answer_mode)
         _write_csv(args.out / f"restart_values_{finish}.csv", values)
         restart[finish] = summarize_restart(values) if values else []
     (args.out / "restart_summary.json").write_text(json.dumps(restart, indent=2), encoding="utf-8")
 
     summary = {
         "protocol_hash": protocol.hash(),
-        "inputs": {"dev": {"path": str(args.dev), "sha256": _sha256(args.dev)},
+        "answer_mode": args.answer_mode,
+        "inputs": {"dev": [{"path": str(p), "sha256": _sha256(p)} for p in args.dev],
                    "test": {"path": str(args.test), "sha256": _sha256(args.test)}},
         "dev_examples": int(len(X)), "horizons": list(HORIZONS), "hidden": args.hidden,
         "cv_metrics": cv, "restart": restart,

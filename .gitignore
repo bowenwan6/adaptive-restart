@@ -9,3 +9,5 @@ results/raw/
 *.lock
 *.tmp
 .DS_Store
+# Per-state Restart tables are large; regenerate them with adaptive_restart.evaluate.
+results/*/restart_values_*.csv

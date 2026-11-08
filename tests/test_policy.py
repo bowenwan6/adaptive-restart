@@ -59,6 +59,15 @@ class ReplayTests(unittest.TestCase):
         out = replay(long, 2048, NeverStop(), self.p)
         self.assertEqual((out.reason, out.tokens, out.correct), ("natural_forced", 1000 + 4 + SAMPLE_LEN, 1.0))
 
+    def test_short_answer_mode_uses_the_end_probe(self):
+        t = make_traj(self.p, think_len=900, ended=True, correct_from=800, answer_len=100,
+                      answer_correct=False)
+        self.assertEqual(replay(t, 2048, NeverStop(), self.p).reason, "natural")
+        out = replay(t, 2048, NeverStop(), self.p, answer_mode="short")
+        self.assertEqual((out.reason, out.tokens, out.correct), ("natural_forced", 900 + 4 + SAMPLE_LEN, 1.0))
+        with self.assertRaises(ValueError):
+            replay(t, 2048, NeverStop(), self.p, answer_mode="essay")
+
     def test_probing_rule_pays_and_keeps_room(self):
         t = make_traj(self.p, think_len=4096, ended=False, correct_from=10**9, logprob=-5.0)
         out = replay(t, 2048, ConfidenceStop(self.p, min_prob=0.99), self.p)
