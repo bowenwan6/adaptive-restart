@@ -1,0 +1,6 @@
+# GPU runs (Linux + CUDA). Install a vLLM build that matches the GPU driver,
+# then pin what resolved: every collection run also saves pip_freeze.txt.
+vllm
+numpy
+datasets>=3.0
+math-verify[antlr4_13_2]==0.9.0

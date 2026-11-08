@@ -1,0 +1,4 @@
+# Tests, grading and analysis on any machine (no GPU, no vLLM).
+numpy
+math-verify[antlr4_13_2]==0.9.0   # team scorer; same pin as self_consistency
+datasets>=3.0                     # only to download MATH data; unit tests do not need it

@@ -1,0 +1,119 @@
+"""Train the forecaster on dev PAT, replay every rule on test PAT, build Restart tables. CPU only.
+
+    python -m adaptive_restart.evaluate \\
+        --dev runs/pat_dev300/trajectories.graded.jsonl \\
+        --test runs/pat_test_10_109/trajectories.graded.jsonl --out results/eval_v1
+
+Writes forecaster.json, cv_metrics.json, pareto.csv (one row per budget x rule),
+restart_values_{forced,natural}.csv, restart_summary.json and summary.json.
+Thresholds (lambda, confidence) are swept on the test file for the Pareto
+plot; choose operating points on dev before quoting a single number.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+from pathlib import Path
+
+from .forecaster import HORIZONS, Forecaster, build_examples, cross_validate
+from .pat import group_by_uid, read_jsonl
+from .policy import ConfidenceStop, ForecastStop, NeverStop, OracleStop, replay, single_natural, summarize
+from .protocol import Protocol
+from .restart import restart_value_rows, summarize_restart
+
+
+def _floats(text: str) -> list[float]:
+    return [float(x) for x in text.split(",") if x.strip()]
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _write_csv(path: Path, rows: list[dict]) -> None:
+    if not rows:
+        path.write_text("", encoding="utf-8")
+        return
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def _protocol_for(path: Path, explicit: Path | None) -> Protocol:
+    source = explicit or path.parent / "manifest.json"
+    return Protocol.from_json(source)
+
+
+def pareto_rows(test_trajs, protocol: Protocol, model, lambdas, confidences) -> list[dict]:
+    groups = group_by_uid(test_trajs)
+    rules = [("fixed", None, NeverStop()), ("oracle", None, OracleStop())]
+    rules += [("confidence", c, ConfidenceStop(protocol, min_prob=c)) for c in confidences]
+    rules += [("forecast", lam, ForecastStop(model, lam, protocol)) for lam in lambdas]
+    rows = []
+    for budget in protocol.budgets:
+        entries = [("single_natural", None, lambda t, b=budget: single_natural(t, b))]
+        entries += [(name, param, lambda t, b=budget, r=rule: replay(t, b, r, protocol))
+                    for name, param, rule in rules]
+        for name, param, run in entries:
+            outcomes = {uid: [run(t) for t in trajs] for uid, trajs in groups.items()}
+            s = summarize(outcomes)
+            rows.append({"budget": budget, "rule": name, "param": param, "accuracy": s["accuracy"],
+                         "mean_tokens": s["mean_tokens"], "mean_probe_tokens": s["mean_probe_tokens"],
+                         "answer_coverage": s["answer_coverage"], "problems": s["problems"],
+                         "trajectories": s["trajectories"], "reasons": json.dumps(s["reasons"])})
+    return rows
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Train forecaster, replay rules, Restart tables")
+    parser.add_argument("--dev", type=Path, required=True, help="graded dev trajectories")
+    parser.add_argument("--test", type=Path, required=True, help="graded test trajectories")
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--protocol", type=Path, help="default: manifest.json next to --dev")
+    parser.add_argument("--hidden", type=int, default=0, help="0 = logistic, >0 = MLP width")
+    parser.add_argument("--folds", type=int, default=5)
+    parser.add_argument("--lambdas", default="0,1e-5,3e-5,1e-4,3e-4,1e-3")
+    parser.add_argument("--confidences", default="0.5,0.7,0.8,0.9,0.95")
+    args = parser.parse_args(argv)
+
+    protocol = _protocol_for(args.dev, args.protocol)
+    test_protocol = _protocol_for(args.test, None) if (args.test.parent / "manifest.json").exists() else protocol
+    if test_protocol.hash() != protocol.hash():
+        raise SystemExit("dev and test runs used different protocols")
+    dev, test = read_jsonl(args.dev), read_jsonl(args.test)
+    args.out.mkdir(parents=True, exist_ok=True)
+
+    X, Y, M, groups, _ = build_examples(dev, protocol)
+    cv = cross_validate(X, Y, M, groups, k=args.folds, hidden=args.hidden)
+    model = Forecaster(hidden=args.hidden).fit(X, Y, M)
+    model.save(args.out / "forecaster.json")
+    (args.out / "cv_metrics.json").write_text(json.dumps(cv, indent=2), encoding="utf-8")
+
+    rows = pareto_rows(test, protocol, model, _floats(args.lambdas), _floats(args.confidences))
+    _write_csv(args.out / "pareto.csv", rows)
+
+    restart = {}
+    for finish in ("forced", "natural"):
+        values = restart_value_rows(test, protocol, finish=finish)
+        _write_csv(args.out / f"restart_values_{finish}.csv", values)
+        restart[finish] = summarize_restart(values) if values else []
+    (args.out / "restart_summary.json").write_text(json.dumps(restart, indent=2), encoding="utf-8")
+
+    summary = {
+        "protocol_hash": protocol.hash(),
+        "inputs": {"dev": {"path": str(args.dev), "sha256": _sha256(args.dev)},
+                   "test": {"path": str(args.test), "sha256": _sha256(args.test)}},
+        "dev_examples": int(len(X)), "horizons": list(HORIZONS), "hidden": args.hidden,
+        "cv_metrics": cv, "restart": restart,
+    }
+    (args.out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(json.dumps({"dev_examples": int(len(X)), "pareto_rows": len(rows), "cv": cv}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

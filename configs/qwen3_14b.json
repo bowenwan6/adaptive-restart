@@ -1,0 +1,32 @@
+{
+  "model_name": "Qwen/Qwen3-14B",
+  "model_revision": null,
+  "dtype": "bfloat16",
+  "temperature": 0.6,
+  "top_p": 0.95,
+  "top_k": 20,
+  "chunk": 512,
+  "max_think_tokens": 8192,
+  "natural_answer_max_tokens": 1024,
+  "trajectories_per_problem": 4,
+  "thinking_logprobs": 5,
+  "budgets": [
+    512,
+    1024,
+    2048,
+    4096,
+    8192
+  ],
+  "answer_reserve": 64,
+  "grid_probe_samples": 4,
+  "exhaust_probe_samples": 1,
+  "probe_max_tokens": 48,
+  "force_text": "</think>\n\nFinal answer:",
+  "after_think_force_text": "\n\nFinal answer:",
+  "probe_stop": [
+    "\n"
+  ],
+  "base_seed": 42,
+  "prompt_sha256": "e4a2d7a99940ae29e7e801f03c455946eac5c77689e745ab0631130aa72ffaa4",
+  "protocol_version": "ar-v1"
+}

@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+# Raw runs hold full token IDs (tens of MB each); share summaries, not raw runs.
+runs/
+results/raw/
+*.lock
+*.tmp
+.DS_Store
