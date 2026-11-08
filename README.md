@@ -15,8 +15,8 @@ Computation: Counterfactual Action-Value Control for Test-Time Reasoning*
    Continue, counterfactual labels, and an analysis of when restarting beats
    continuing.
 
-Other method owners keep their own repositories. This one joins `CACTest` as
-the submodule `adaptive_restart`.
+Other method owners keep their own repositories. This one is the
+`adaptive_restart` submodule of `CACTest`.
 
 ## Design
 
@@ -42,8 +42,11 @@ This one dataset is enough for:
 **Shared with the team, not copied.**
 - The prompt is `prompt.txt`, byte-identical to `budget_forcing/prompt.txt` and
   sha256-checked.
-- Grading uses `self_consistency`'s `math500-v4-coordinate-spans` scorer
-  through `scoring.TeamScorer`.
+- Grading uses `self_consistency`'s scorer through `scoring.TeamScorer`, and
+  `grade.json` records its `evaluation_version`. The 2026-11-08 runs were
+  graded with v4 (`math500-v4-coordinate-spans`, `1f4e87d`). Muyun's main has
+  used v5 (`math500-v5-wrapped-labels`) since
+  [self-consistency#1](https://github.com/muyun-yang/self-consistency/pull/1).
 - Restart validates states and builds `Result`s with
   `budget_forcing/sllm_exp/methods.py`.
 
@@ -65,7 +68,7 @@ hashes.
 | `adaptive_restart/policy.py` | Rules (fixed, oracle, confidence/DEER-like, forecast/Re-FORC) and replay |
 | `adaptive_restart/restart.py` | `restart_from_state` (team interface) and PAT-derived Restart values |
 | `adaptive_restart/{collect_pat,grade,inspect_run,evaluate}.py` | Command-line entry points |
-| `configs/qwen3_14b.json` | Default protocol (set `model_revision` before real runs) |
+| `configs/qwen3_14b.json` | Default protocol. `model_revision` is null here, so pass `--revision` (as `scripts/radix/` does) |
 | `scripts/` | GPU-day commands |
 
 ## Setup
@@ -105,9 +108,10 @@ scripts/40_evaluate.sh                    # CPU: forecaster, Pareto table, Resta
 `evaluate` takes several dev runs (`--dev A.jsonl B.jsonl`). By default,
 `--answer-mode short` grades a trace that closed `</think>` itself by the
 one-line answer forced right after it, exactly like every forced stop.
-`--answer-mode natural` uses its own written answer instead. The team scorer
-(v4) misreads many of Qwen3-14B's written answers; see
-muyun-yang/self-consistency#1.
+`--answer-mode natural` uses its own written answer instead. The team's v4
+scorer misreads many of Qwen3-14B's written answers (`**Final answer:** x` is
+read as `** x`). v5 fixes these wrapped labels, but still misses an answer
+written on the line after the label and an answer written as a sentence.
 
 `scripts/radix/` holds the scripts that ran the 2026-11-08 queue on a RADIX
 H200 node: environment setup, one step per call, and a deadline-aware queue.
@@ -148,6 +152,42 @@ results = restart_from_state(backend, state, budget=2048, action_tokens=512, see
 - `Result.output_ids` is the **new trace only**; the discarded prefix is in
   `events[0]`. So `charged_tokens == len(prefix) + len(output_ids)`.
 
+## First results (2026-11-08)
+
+Qwen3-14B on MATH-500 indices 10–109, 4 trajectories per problem
+(`results/eval_v1_short/`). Every stop, natural or forced, is graded by the
+one-line answer forced after `</think>`, so all stopping points are
+comparable. Charged tokens include every probe a rule pays for.
+
+![Accuracy against charged tokens](results/eval_v1_short/pareto_math500_10_109.png)
+
+Accuracy / mean charged tokens:
+
+| Budget | Team protocol (cut off = abstain, v4) | Forced answer at budget | Oracle stop | Re-FORC-style, λ=0 | Re-FORC-style, λ=1e-4 |
+|---:|---:|---:|---:|---:|---:|
+| 1024 | 17.8% | 75.5% / 898 | 78.5% / 682 | 67.5% / 749 | 67.3% / 720 |
+| 2048 | 37.5% | 81.5% / 1,447 | 85.5% / 877 | 79.8% / 1,246 | 79.8% / 1,104 |
+| 4096 | 56.0% | 86.3% / 2,058 | 90.8% / 1,117 | 85.5% / 1,876 | 84.5% / 1,391 |
+| 8192 | 66.5% | 90.0% / 2,620 | 94.8% / 1,360 | 89.5% / 2,333 | 86.0% / 1,516 |
+
+- **Forcing an answer at the budget matters most.** Under the team protocol a
+  trace that is cut off abstains, so 2048 tokens give 37.5%. Muyun's HF
+  Single 1×2048 run on the same slice gets 36/100 under v4 (44/100 under v5;
+  [her report](https://github.com/muyun-yang/self-consistency/blob/main/results/reports/SELF_CONSISTENCY_QWEN3_14B_RESULTS.md)),
+  so the vLLM and HF backends agree.
+- **Stopping earlier has room.** The oracle stops at the first checkpoint
+  whose forced answer is right. From 2K to 8K it is 4–5 points above the
+  forced answer with 52–61% of its tokens.
+- **Re-FORC-style v1** (black-box features, logistic forecaster): from 2K to
+  8K, λ=0 saves 9–14% of tokens for 0.5–1.8 points, and λ=1e-4 saves 24–42%
+  for 1.8–4 points. At 1K it is worse than not stopping early. An MLP
+  (`results/eval_v1_short_mlp32/`) gives about the same.
+- λ was swept on the test slice to draw the curve. Choose it on dev before
+  reporting a single number.
+- **Restart vs Continue** (`restart_summary.json`, forced answer at budget B):
+  on average Restart's Q is lower than Continue's at every budget (by 0.19 at
+  1K, 0.08 at 8K), and Restart is better in only 4.7–6.7% of states.
+
 ## Status (2026-11-08)
 
 - **Tested on CPU (44 tests):**
@@ -170,3 +210,9 @@ results = restart_from_state(backend, state, budget=2048, action_tokens=512, see
     Re-FORC;
   - a live online runner for the adaptive policy;
   - GSM8K and AIME loaders.
+
+## Contributing
+
+`main` is protected: every change goes through a pull request (no approval
+needed). Direct pushes, force pushes and deleting `main` are blocked, for
+admins too.
