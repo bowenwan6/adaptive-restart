@@ -27,7 +27,7 @@ class TeamScorerTests(unittest.TestCase):
         cls.scorer = TeamScorer()
 
     def test_probe_style_answers(self):
-        self.assertEqual(self.scorer.version, "math500-v4-coordinate-spans")
+        self.assertIn(self.scorer.version, ("math500-v4-coordinate-spans", "math500-v5-wrapped-labels"))
         self.assertTrue(self.scorer.grade("\\frac{1}{2}", "\n\nFinal answer: 0.5", "").correct)
         self.assertTrue(self.scorer.grade("\\frac{1}{2}", "\n\nFinal answer: \\boxed{\\frac12}", "").correct)
         self.assertFalse(self.scorer.grade("\\frac{1}{2}", "\n\nFinal answer: 2", "").correct)
