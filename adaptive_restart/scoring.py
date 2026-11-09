@@ -1,4 +1,4 @@
-"""Grade answers with the team's MATH-500 scorer (self_consistency, math500-v4).
+"""Grade answers with the team's MATH-500 scorer (self_consistency, math500-v4 or v5).
 
 ``TeamScorer.grade`` makes the same calls as budget-forcing's ``score_final``:
 extract the final answer from the text after ``</think>``, run a one-sample

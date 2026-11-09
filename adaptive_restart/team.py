@@ -1,7 +1,7 @@
 """Find teammates' repositories and import from them -- never copy their code.
 
 * self_consistency (Muyun): the shared MATH-500 scorer ``src.evaluation.math500``
-  (``math500-v4-coordinate-spans``).
+  (``math500-v4-coordinate-spans`` or ``math500-v5-wrapped-labels``).
 * budget_forcing (Yuetong): the reasoning-state schema, ``Result`` and helpers in
   ``sllm_exp.methods`` used by Continue v2; Restart mirrors that interface.
 
