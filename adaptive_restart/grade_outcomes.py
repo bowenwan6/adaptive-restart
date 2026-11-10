@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from collections import defaultdict
 from pathlib import Path
 
@@ -29,28 +30,69 @@ def load_outcomes(path: Path) -> list[dict]:
     return rows
 
 
+def _last_boxed(text: str) -> str | None:
+    start = text.rfind("\\boxed{")
+    if start < 0:
+        return None
+    i, depth = start + len("\\boxed{"), 1
+    for j in range(i, len(text)):
+        depth += {"{": 1, "}": -1}.get(text[j], 0)
+        if depth == 0:
+            return text[i:j]
+    return None
+
+
+def lenient_candidates(text: str) -> list[str]:
+    """Answers v5 misses on Qwen3-14B: next-line answers, sentences, a last boxed value.
+
+    Reference only (column ``correct_lenient``); the official grade stays the team scorer's.
+    """
+    out = []
+    boxed = _last_boxed(text)
+    if boxed:
+        out.append(boxed)
+    m = list(re.finditer(r"final answer\W*\n+\s*([^\n]+)", text, re.I))
+    if m:
+        out.append(m[-1].group(1).strip().strip("$*").strip())
+    lines = [l for l in text.splitlines() if re.search(r"final answer", l, re.I)]
+    if lines:
+        maths = re.findall(r"\$([^$]+)\$", lines[-1])
+        if maths:
+            out.append(maths[-1])
+        nums = re.findall(r"-?\d+(?:\.\d+)?(?:/\d+)?", lines[-1])
+        if len(nums) == 1 and not maths:          # a plain sentence with one number in it
+            out.append(nums[0])
+    return [c for c in out if c]
+
+
 def grade(rows, problems, scorer) -> list[dict]:
     cache = {}
     out = []
     for r in rows:
         if r["status"] != "ok":
             out.append({"outcome_id": r["outcome_id"], "final_answer": None, "correct": None,
-                        "evaluation_version": scorer.version})
+                        "correct_lenient": None, "evaluation_version": scorer.version})
             continue
         p = problems[r["problem_id"]]
         key = (r["problem_id"], r["final_text"])
         if key not in cache:
             g = scorer.grade(p["gold"], r["final_text"], p["question"])
-            cache[key] = (g.extracted, g.correct)
-        extracted, correct = cache[key]
+            lenient = g.correct
+            if not lenient and r["final_text"] and hasattr(scorer, "module"):
+                eq = scorer.module.math_answers_equivalent
+                lenient = any(bool(eq(p["gold"].strip(), c, question=p["question"]))
+                              for c in lenient_candidates(r["final_text"]))
+            cache[key] = (g.extracted, g.correct, bool(lenient))
+        extracted, correct, lenient = cache[key]
         out.append({"outcome_id": r["outcome_id"], "final_answer": extracted, "correct": correct,
-                    "evaluation_version": scorer.version})
+                    "correct_lenient": lenient, "evaluation_version": scorer.version})
     return out
 
 
 def summarise(rows, grades, states) -> dict:
     g = {x["outcome_id"]: x for x in grades}
-    cell = defaultdict(lambda: {"n": 0, "correct": 0, "charged": 0, "infeasible": 0, "reasons": defaultdict(int)})
+    cell = defaultdict(lambda: {"n": 0, "correct": 0, "lenient": 0, "charged": 0, "infeasible": 0,
+                                "reasons": defaultdict(int)})
     per_state = defaultdict(lambda: defaultdict(list))
     for r in rows:
         pos = states[r["state_id"]]["spent_tokens"]
@@ -61,6 +103,7 @@ def summarise(rows, grades, states) -> dict:
         ok = bool(g[r["outcome_id"]]["correct"])
         c["n"] += 1
         c["correct"] += ok
+        c["lenient"] += bool(g[r["outcome_id"]].get("correct_lenient"))
         c["charged"] += r["total_charged_tokens"]
         c["reasons"][r["finish_reason"]] += 1
         per_state[(r["state_id"], r["finish"] if r["action"] != "stop" else "any")][r["action"]].append(ok)
@@ -68,6 +111,7 @@ def summarise(rows, grades, states) -> dict:
     for (action, finish, pos), c in sorted(cell.items()):
         table.append({"action": action, "finish": finish, "spent": pos, "outcomes": c["n"],
                       "accuracy": round(c["correct"] / c["n"], 4) if c["n"] else None,
+                      "accuracy_lenient": round(c["lenient"] / c["n"], 4) if c["n"] else None,
                       "mean_total_charged": round(c["charged"] / c["n"], 1) if c["n"] else None,
                       "infeasible": c["infeasible"], "finish_reasons": dict(c["reasons"])})
     # Restart vs Continue on the same state, same finish: share of states where Restart's Q is higher.
