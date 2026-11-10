@@ -306,7 +306,8 @@ def _outcome(job: Job, finish: str, phash: str, *, status="ok", reason=None, thi
         raise AssertionError(f"budget broken: {total} > {s['total_budget']}")
 
     if _ended(think):
-        finish_reason = "ended_without_answer"
+        # The model wrote its answer and EOS without closing </think>: accept what it wrote.
+        finish_reason = "ended_in_thinking"
     elif not answer_ids:
         finish_reason = "budget_exhausted"
     elif inserted:
@@ -315,7 +316,11 @@ def _outcome(job: Job, finish: str, phash: str, *, status="ok", reason=None, thi
         finish_reason = "natural_answer"
     if answer_ids and answer_reason == "length":
         finish_reason += "_truncated"
-    text = engine.decode(answer_ids) if engine is not None and answer_ids else None
+    text = None
+    if engine is not None and answer_ids:
+        text = engine.decode(answer_ids)
+    elif engine is not None and _ended(think):
+        text = engine.decode(think[-1024:])
 
     traces = []
     if job.inserted_ids:
