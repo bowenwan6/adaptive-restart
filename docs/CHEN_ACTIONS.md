@@ -17,12 +17,19 @@ outcome = run_action(backend, state, "restart", ActionProtocol(), seed=0, finish
 
 ## Actions
 
-| Action | Action-phase context | Notes |
-|---|---|---|
-| `continue` | P + H | infeasible if H already closed `</think>` or ended |
-| `restart` (default `informed`) | P with a note inside the user turn: the earlier reasoning H, marked as possibly wrong, and an instruction not to repeat it | the note text is inserted control text and is charged; H was already paid for (it is in C) and is not charged again |
-| `restart` (`fresh`) | P only | |
-| `stop` | none | answers at once |
+| Action | Action-phase context | Finish context | Notes |
+|---|---|---|---|
+| `continue` | P + H | P + H + new reasoning | infeasible if H already closed `</think>` or ended |
+| `restart` (default `informed`) | P with a note inside the user turn: the earlier reasoning H, marked as possibly wrong, and an instruction not to repeat it | P + new reasoning | the note text is inserted control text and is charged; H was already paid for (it is in C) and is not charged again |
+| `restart` (`fresh`) | P only | P + new reasoning | |
+| `stop` | none | P + H | answers at once |
+
+Informed Restart looks at the earlier attempt only while it writes the new
+reasoning. The common finish (thinking on to the budget, the forced insert and
+the answer) drops the note and H, so it runs from the original prompt plus the
+new reasoning: the diagram's "P + 新增推理". This is the default since
+2026-11-11. `ActionProtocol(restart_finish_keeps_earlier=True)` keeps the note
+and H in the finish, as the 2026-11-10 run did; it changes the protocol hash.
 
 The action phase thinks for at most `delta` tokens (default 512), and never so far that
 less than `finish_reserve` (512) tokens are left for the answer.
@@ -53,8 +60,9 @@ Fields from Chen's screenshot: `state_id`, `action`, `status` (`ok` / `infeasibl
 `delta_inserted_tokens`, `delta_charged_tokens`, `total_charged_tokens`, `traces`.
 Extra fields: `outcome_id` (sha256 of state, action, seed, finish, protocol hash),
 `problem_id`, `seed`, `finish`, `protocol_hash`, `final_text`, and `intermediate`
-(the single-path state right after the action phase: the diagram's
-"动作阶段的中间结果").
+(the single-path state the finish starts from: the diagram's
+"动作阶段的中间结果"; for Restart its prompt is P and its prefix is the new
+reasoning).
 
 `final_answer` is left empty on the GPU. `python -m adaptive_restart.grade_outcomes`
 fills a separate `grades.jsonl` (`final_answer`, `correct`, `evaluation_version`); the
@@ -65,7 +73,9 @@ outcomes file never holds gold.
 `prefix_already_ended` / `insufficient_budget` for infeasible jobs.
 
 `traces` segments: `restart_note`, `action`, `think_to_budget`, `forced_insert`,
-`answer`, each with its exact `token_ids`.
+`answer`, each with its exact `token_ids`. `restart_note.kept_for_finish` says
+whether the finish still saw the earlier attempt, and `answer.input_len` is the
+length of the context the answer was sampled from.
 
 ## Seeds
 
@@ -84,3 +94,5 @@ python -m adaptive_restart.collect_actions run --states states.jsonl --out <dir>
 ```
 
 The run is resumable (`outcome_id`) and stops starting new waves at `--deadline`.
+`--restart-mode fresh` runs the plain Restart, and `--restart-finish-keeps-earlier`
+reproduces the 2026-11-10 finish.
