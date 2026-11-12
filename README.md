@@ -10,10 +10,15 @@ Computation: Counterfactual Action-Value Control for Test-Time Reasoning*
    thinking only while some h pays for itself; otherwise it stops and forces
    the answer. This is the state-quality baseline the action-value controller
    has to beat (proposal Q2).
-2. **The Restart action.** Discard the current reasoning and resample from the
-   prompt. This includes an executor with the same interface as Yuetong's
-   Continue, counterfactual labels, and an analysis of when restarting beats
-   continuing.
+2. **The Restart action.** Start the attempt again within the remaining
+   budget. By default the restart is *informed*: the new attempt's user
+   message shows the earlier reasoning, marked as possibly wrong, with an
+   instruction not to repeat it. Once the new attempt has written its Δ
+   tokens, the earlier reasoning is dropped, and the common finish runs from
+   the prompt plus the new reasoning only. A *fresh* restart (prompt only) is
+   kept as a control. This includes Chen's `run_action` interface for
+   Continue, Restart and Stop, counterfactual labels, and an analysis of when
+   restarting beats continuing.
 
 Other method owners keep their own repositories. This one is the
 `adaptive_restart` submodule of `CACTest`.
@@ -84,6 +89,68 @@ Each cell is accuracy / mean charged tokens:
   rises from 4.7% to 6.7%.
 - Continue's label is a single sample and Restart's a mean of 3, so both are
   noisy.
+- This is the fresh Restart, valued from PAT. The informed Restart is
+  measured directly in the action module below.
+
+## Action module (Chen's diagram, 2026-11-10)
+
+`adaptive_restart/actions.py` implements the team diagram "Action 模块内部工作流程"
+for Continue, Restart and Stop; Branch is Muyun's. Details are in
+[docs/CHEN_ACTIONS.md](docs/CHEN_ACTIONS.md).
+
+```python
+from adaptive_restart.actions import ActionProtocol, run_action
+outcome = run_action(backend, state, "restart", ActionProtocol(), seed=0, finish="answer_now")
+```
+
+- Each call runs one action phase of at most Δ new thinking tokens, then the
+  common finish (`answer_now` or `think_to_budget`), and returns one outcome.
+- Every generated or inserted token is charged. C + action + finish ≤ B is
+  checked for every outcome, and the input state is checked unchanged.
+
+| Action | Action phase sees | Common finish sees |
+|---|---|---|
+| Continue | P + H | P + H + new reasoning |
+| Restart (informed, default) | P, with H and a note inside the user turn | P + new reasoning |
+| Restart (fresh) | P | P + new reasoning |
+| Stop | (no action phase) | P + H |
+
+- Restart's note is charged as inserted tokens. H is already in C, so it is
+  not charged again.
+- Since 2026-11-11 the finish drops H and the note.
+  `ActionProtocol(restart_finish_keeps_earlier=True)` (collector flag
+  `--restart-finish-keeps-earlier`) keeps them, as the 2026-11-10 run did.
+
+### Results (2026-11-10, run before the finish dropped H)
+
+Setup:
+- Qwen3-14B on one RADIX H200 with SGLang.
+- 657 states cut at 512, 1024 and 2048 tokens from the 2026-11-08 dev
+  trajectories (MATH train, 294 problems, trajectory 0).
+- B = 4096, Δ = 512, at least 4 seeds per state and action; 23,196 outcomes.
+
+Accuracy under the team scorer v5, answering right after the action phase.
+Mean charged tokens are in brackets:
+
+| Spent | States | Continue | Restart (informed) | Restart (fresh) | Stop |
+|---:|---:|---:|---:|---:|---:|
+| 512 | 294 | 69.3% (1,434) | **76.0%** (1,416) | 67.9% (1,516) | 69.1% (993) |
+| 1024 | 226 | 67.5% (2,024) | **72.5%** (1,992) | 63.4% (2,112) | 64.8% (1,572) |
+| 2048 | 137 | 62.1% (3,199) | **70.5%** (3,051) | 43.8% (3,299) | 55.3% (2,738) |
+
+- **Informed Restart wins at every cut point.** It beats Continue by 4.9–8.4
+  points, fresh Restart by 8.2–26.7 and Stop by 6.9–15.2. All
+  problem-clustered bootstrap 95% CIs exclude 0.
+- **These numbers need a rerun.** In this run the finish still saw H. The
+  action phase is the same under the new default, but the finish context is
+  not, so the table does not yet describe the current Restart.
+- **Forcing `</think>\n\n` is unreliable.** The model often keeps reasoning
+  after it, and 20–33% of answers are cut off before they finish (by the
+  1,024-token cap or by the budget). Every action is affected, so the
+  comparison is fair but absolute accuracy is low. The PAT forcing
+  (`</think>\n\nFinal answer:`, at most 48 tokens) is the proposed fix.
+- The raw run stays out of git. `scripts/compare_action_runs.py` and
+  `scripts/bootstrap_action_diffs.py` rebuild the tables from graded outcomes.
 
 ## Design
 
@@ -101,8 +168,8 @@ This one dataset is enough for:
   they never exceed the budget.
 - **Baselines.** Single under the team's protocol (abstain when cut off), and
   Single with a forced answer at the budget.
-- **Restart labels without per-state rollouts.** A restart never sees the
-  discarded prefix, so Q(s, Restart) = p_fresh(problem, B - t). We estimate it
+- **Fresh-Restart labels without per-state rollouts.** A fresh restart never
+  sees the discarded prefix, so Q(s, Restart) = p_fresh(problem, B - t). We estimate it
   from the problem's *other* trajectories, leaving the state's own trajectory
   out (`restart.restart_value_rows`).
 
@@ -133,10 +200,13 @@ hashes.
 | `adaptive_restart/features.py` | Online features at a checkpoint (tested for no lookahead) |
 | `adaptive_restart/forecaster.py` | psi(h \| s) labels, numpy model, CV metrics (AUROC, ECE) |
 | `adaptive_restart/policy.py` | Rules (fixed, oracle, confidence/DEER-like, forecast/Re-FORC) and replay |
-| `adaptive_restart/restart.py` | `restart_from_state` (team interface) and PAT-derived Restart values |
+| `adaptive_restart/restart.py` | `restart_from_state` (Yuetong's Continue interface, fresh Restart) and PAT-derived Restart values |
+| `adaptive_restart/actions.py` | Chen's `run_action`: Continue, Restart (informed or fresh), Stop, and the common finish |
+| `adaptive_restart/sglang_engine.py` | Engine over a running SGLang server, with exact input IDs |
+| `adaptive_restart/{collect_actions,grade_outcomes}.py` | Shared states and action outcomes; offline grades in a separate file |
 | `adaptive_restart/{collect_pat,grade,inspect_run,evaluate}.py` | Command-line entry points |
 | `configs/qwen3_14b.json` | Default protocol. `model_revision` is null here, so pass `--revision` (as `scripts/radix/` does) |
-| `scripts/` | GPU-day commands; `plot_readme_figures.py` draws `docs/figures/` |
+| `scripts/` | GPU-day commands; `plot_readme_figures.py` draws `docs/figures/`; `compare_action_runs.py` and `bootstrap_action_diffs.py` compare graded action runs |
 
 ## Setup
 
@@ -208,6 +278,9 @@ problem list or engine is refused, so use a new `--output` instead.
 
 ## Team interface: Restart
 
+Chen's interface is `run_action` (see the action module above). The older
+interface, matching Yuetong's Continue, runs the fresh Restart:
+
 ```python
 from adaptive_restart.restart import restart_from_state
 results = restart_from_state(backend, state, budget=2048, action_tokens=512, seed=problem_seed, k=2)
@@ -220,14 +293,16 @@ results = restart_from_state(backend, state, budget=2048, action_tokens=512, see
 - `Result.output_ids` is the **new trace only**; the discarded prefix is in
   `events[0]`. So `charged_tokens == len(prefix) + len(output_ids)`.
 
-## Status (2026-11-08)
+## Status (2026-11-11)
 
-- **Tested on CPU (44 tests):**
+- **Tested on CPU (56 tests):**
   - protocol and data loading, checked against the pinned MATH-500 file and
     Muyun's archived problem IDs;
   - PAT collection logic;
   - features, forecaster, replay accounting;
   - Restart, both versions;
+  - the action module: budget invariant, unchanged input state, the action
+    and finish contexts of every action, infeasible cases;
   - the command-line entry points end to end.
 - **First GPU run (2026-11-08, RADIX 1× H200, vLLM 0.33.0, Qwen3-14B
   `40c069824f42`):**
@@ -237,11 +312,16 @@ results = restart_from_state(backend, state, budget=2048, action_tokens=512, see
   - Evaluation summaries and the Pareto figure are in
     `results/eval_v1_short/` (logistic) and `results/eval_v1_short_mlp32/`.
     The per-state Restart CSVs and the raw runs stay out of git.
+- **Action-module run (2026-11-10, RADIX 1× H200, SGLang):** 23,196
+  outcomes on 657 dev states (results above). Restart's finish changed
+  afterwards, so the informed-Restart cells need a rerun.
 - **Not built yet:**
   - hidden-state (penultimate-layer) features, which bring this closer to
     Re-FORC;
   - a live online runner for the adaptive policy;
-  - GSM8K and AIME loaders.
+  - GSM8K and AIME loaders;
+  - a rerun of the action module with the new Restart finish and the
+    `Final answer:` forcing.
 
 ## Contributing
 

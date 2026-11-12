@@ -143,6 +143,52 @@ class ActionTests(unittest.TestCase):
         b = run_action(ToyEngine(), state, "continue", self.protocol, 5)
         self.assertEqual(a, b)
 
+    def test_restart_finish_sees_prompt_and_new_reasoning_only(self):
+        # The earlier attempt (token 1600) steers the action phase only. Every
+        # finish call (think_to_budget and answer) runs from P + new reasoning.
+        state = make_state(prefix_len=300)
+        prompt = state["prompt_ids"]
+        outs = run_actions(self.engine, self.protocol, [Job(state, "restart", s) for s in range(6)])
+        action_calls = [c for c in self.engine.calls if 1600 in c.context]
+        finish_calls = [c for c in self.engine.calls if 1600 not in c.context]
+        self.assertEqual(len(action_calls), 6)
+        self.assertTrue(all(c.stop_at_think_end for c in action_calls))
+        self.assertTrue(any(c.stop_at_think_end for c in finish_calls))       # some thinking was extended
+        self.assertTrue(any(not c.stop_at_think_end for c in finish_calls))   # and answers were sampled
+        for c in finish_calls:
+            self.assertEqual(list(c.context[:len(prompt)]), prompt)
+        answer_contexts = [list(c.context) for c in finish_calls if not c.stop_at_think_end]
+        for o in outs:
+            seg = {t["phase"]: t for t in o["traces"]}
+            self.assertFalse(seg["restart_note"]["kept_for_finish"])
+            think = seg["action"]["token_ids"]
+            if o["finish"] == "think_to_budget":
+                think = think + seg.get("think_to_budget", {}).get("token_ids", [])
+            if "answer" in seg:
+                expected = prompt + think + seg.get("forced_insert", {}).get("token_ids", [])
+                self.assertIn(expected, answer_contexts)
+                self.assertEqual(seg["answer"]["input_len"], len(expected))
+            self.assertEqual(o["intermediate"]["prompt_len"], len(prompt))
+            self.assertEqual(o["intermediate"]["prefix_len"], len(seg["action"]["token_ids"]))
+            self.assertLessEqual(o["total_charged_tokens"], state["total_budget"])
+
+    def test_keep_earlier_flag_restores_the_old_finish(self):
+        state = make_state(prefix_len=300)
+        protocol = ActionProtocol(restart_finish_keeps_earlier=True)
+        o = run_action(self.engine, state, "restart", protocol, seed=1)
+        action_context = list(self.engine.calls[0].context)
+        answer_call = [c for c in self.engine.calls if not c.stop_at_think_end][0]
+        self.assertEqual(list(answer_call.context[:len(action_context)]), action_context)
+        self.assertTrue([t for t in o["traces"] if t["phase"] == "restart_note"][0]["kept_for_finish"])
+        self.assertNotEqual(protocol.hash(), ActionProtocol().hash())
+
+    def test_continue_finish_keeps_its_prefix(self):
+        state = make_state()
+        run_action(self.engine, state, "continue", self.protocol, seed=4, finish="think_to_budget")
+        for c in self.engine.calls:
+            self.assertEqual(list(c.context[:len(state["prompt_ids"]) + len(state["prefix_ids"])]),
+                             state["prompt_ids"] + state["prefix_ids"])
+
 
 if __name__ == "__main__":
     unittest.main()

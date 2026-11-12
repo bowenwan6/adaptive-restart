@@ -106,7 +106,8 @@ def collect(args) -> int:
     from .sglang_engine import SGLangEngine
 
     protocol = ActionProtocol(delta=args.delta, finish_reserve=args.finish_reserve,
-                              answer_max_tokens=args.answer_max_tokens, restart_mode=args.restart_mode)
+                              answer_max_tokens=args.answer_max_tokens, restart_mode=args.restart_mode,
+                              restart_finish_keeps_earlier=args.restart_finish_keeps_earlier)
     phash = protocol.hash()
     engine = SGLangEngine(args.url, args.tokenizer, temperature=protocol.temperature,
                           top_p=protocol.top_p, top_k=protocol.top_k, batch=args.batch, workers=args.workers)
@@ -200,6 +201,8 @@ def main(argv=None) -> int:
     r.add_argument("--finish-reserve", type=int, default=512)
     r.add_argument("--answer-max-tokens", type=int, default=1024)
     r.add_argument("--restart-mode", default="informed")
+    r.add_argument("--restart-finish-keeps-earlier", action="store_true",
+                   help="let the finish still see the earlier attempt (the 2026-11-10 run did)")
     r.add_argument("--max-states", type=int)
     r.add_argument("--wave", type=int, default=40)
     r.add_argument("--parallel-waves", type=int, default=2)

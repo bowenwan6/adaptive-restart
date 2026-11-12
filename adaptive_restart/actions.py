@@ -15,6 +15,9 @@ restart   ``informed`` (default): a new attempt whose user message shows the
           earlier reasoning H and asks the model not to repeat it, because it may
           be wrong. The note around H is inserted control text and is charged;
           H itself was already paid for (it is inside C) and is not charged again.
+          The common finish then drops the note and H: it runs from P plus the
+          new reasoning only (``restart_finish_keeps_earlier=True`` keeps them,
+          as in the 2026-11-10 run).
           ``fresh``: the original prompt P only.
 stop      no more thinking; answer now.
 
@@ -23,6 +26,9 @@ Common finish (``finish``)
 answer_now       after the action phase, answer at once.
 think_to_budget  after the action phase, keep thinking until only
                  ``finish_reserve`` tokens are left, then answer.
+
+The finish runs from P + H + new reasoning for Continue, from P + new
+reasoning for Restart, and from P + H for Stop.
 
 If the model closes ``</think>`` itself, its own answer is used (nothing
 inserted). Otherwise ``force_text`` (default ``</think>\\n\\n``, 2 tokens) is
@@ -69,6 +75,7 @@ class ActionProtocol:
     answer_max_tokens: int = 1024
     force_text: str = "</think>\n\n"
     restart_mode: str = "informed"   # "informed" | "fresh"
+    restart_finish_keeps_earlier: bool = False   # True: the finish still sees the note and H
     restart_note_head: str = RESTART_NOTE_HEAD
     restart_note_tail: str = RESTART_NOTE_TAIL
     temperature: float = 0.6
@@ -101,6 +108,7 @@ class Job:
     status: str = "ok"
     reason: str | None = None
     action_context: list[int] = field(default_factory=list)
+    finish_context: list[int] = field(default_factory=list)   # what the action tokens are appended to for the finish
     inserted_ids: list[int] = field(default_factory=list)   # restart note (charged)
     reused_prefix_tokens: int = 0
     action_ids: list[int] = field(default_factory=list)
@@ -157,6 +165,18 @@ def restart_context(engine, protocol: ActionProtocol, state: dict) -> tuple[list
     return context, head + tail, len(earlier)
 
 
+def finish_context(protocol: ActionProtocol, state: dict, action: str, action_context: list[int]) -> list[int]:
+    """The context the common finish appends the action tokens to.
+
+    Restart's earlier attempt (and the note around it) only steers the new
+    attempt. The finish sees P plus the new reasoning, the diagram's
+    "P + 新增推理", unless ``restart_finish_keeps_earlier`` is set.
+    """
+    if action == "restart" and not protocol.restart_finish_keeps_earlier:
+        return list(state["prompt_ids"])
+    return list(action_context)
+
+
 def _think_limit(job: Job, protocol: ActionProtocol, used: int) -> int:
     state = job.state
     room = state["total_budget"] - state["spent_tokens"] - len(job.inserted_ids) - used
@@ -198,6 +218,7 @@ def run_actions(engine, protocol: ActionProtocol, jobs: Sequence[Job]) -> list[d
             job.action_context = list(s["prompt_ids"]) + list(s["prefix_ids"])
             if IM_END in s["prefix_ids"]:
                 job.status, job.reason = "infeasible", "prefix_already_ended"
+        job.finish_context = finish_context(protocol, s, job.action, job.action_context)
         if job.status == "ok" and job.action != "stop" and min(protocol.delta, _think_limit(job, protocol, 0)) < 1:
             job.status, job.reason = "infeasible", "insufficient_budget"
         if job.status == "ok" and job.action == "stop" and s["total_budget"] - s["spent_tokens"] < 1:
@@ -218,7 +239,7 @@ def run_actions(engine, protocol: ActionProtocol, jobs: Sequence[Job]) -> list[d
            and not _closed(j.action_ids) and not _ended(j.action_ids)
            and _think_limit(j, protocol, len(j.action_ids)) > 0]
     outs = engine.generate([
-        _sampling(protocol, j.action_context + j.action_ids, _think_limit(j, protocol, len(j.action_ids)),
+        _sampling(protocol, j.finish_context + j.action_ids, _think_limit(j, protocol, len(j.action_ids)),
                   derive_seed(j.seed, "extend", j.action), True)
         for j in ext
     ])
@@ -241,7 +262,7 @@ def run_actions(engine, protocol: ActionProtocol, jobs: Sequence[Job]) -> list[d
                 plans.append((job, finish, think, [], None))      # ended without an answer channel
                 continue
             inserted = [] if closed_already else list(force_ids)
-            plans.append((job, finish, think, inserted, job.action_context + think + inserted))
+            plans.append((job, finish, think, inserted, job.finish_context + think + inserted))
     # Stop and finishes that share identical inputs get one sample (same seed, same context).
     keyed = {}
     for job, finish, think, inserted, context in plans:
@@ -326,23 +347,26 @@ def _outcome(job: Job, finish: str, phash: str, *, status="ok", reason=None, thi
     if job.inserted_ids:
         traces.append({"phase": "restart_note", "token_ids": list(job.inserted_ids),
                        "reused_prefix_tokens": job.reused_prefix_tokens,
-                       "context_len": len(job.action_context), "charged": True})
+                       "context_len": len(job.action_context),
+                       "kept_for_finish": job.finish_context == job.action_context, "charged": True})
     if job.action != "stop":
         traces.append({"phase": "action", "token_ids": job.action_ids, "reason": job.action_reason,
                        "input_len": len(job.action_context), "charged": True})
     if finish == "think_to_budget" and job.extend_ids:
         traces.append({"phase": "think_to_budget", "token_ids": job.extend_ids, "reason": job.extend_reason,
-                       "input_len": len(job.action_context) + len(job.action_ids), "charged": True})
+                       "input_len": len(job.finish_context) + len(job.action_ids), "charged": True})
     if inserted:
         traces.append({"phase": "forced_insert", "token_ids": inserted, "charged": True})
     if answer_ids:
-        traces.append({"phase": "answer", "token_ids": answer_ids, "reason": answer_reason, "charged": True})
+        traces.append({"phase": "answer", "token_ids": answer_ids, "reason": answer_reason,
+                       "input_len": len(job.finish_context) + len(think) + len(inserted), "charged": True})
 
     intermediate = None
     if job.action != "stop":
-        # The diagram's "动作阶段的中间结果": the single-path context right after the action phase.
+        # The diagram's "动作阶段的中间结果": the single-path state the finish starts from.
+        # For Restart that is P + the new reasoning (the earlier attempt is dropped).
         if job.action == "restart":
-            prompt = job.action_context
+            prompt = job.finish_context
         else:
             prompt = list(s["prompt_ids"])
         prefix = (list(s["prefix_ids"]) if job.action == "continue" else []) + job.action_ids
