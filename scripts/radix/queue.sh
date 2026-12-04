@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs the steps in order, one GPU job at a time. Skips finished steps, stops on a failure,
 # on ~/ar/STOP, or when a step would not finish before the deadline in ~/ar/deadline_utc
-# (epoch seconds; Bowen's extension can move it). Minutes per step are conservative estimates.
+# (epoch seconds; extending the node assignment can move it). Minutes per step are conservative estimates.
 STEPS="pat_dev_1_100:20 pat_test_10_109:20 pat_dev_101_300:30 sc_debug:15 sc_single:110 sc_sc:60"
 MARGIN_MIN=20     # leave time to copy results back before expiry
 for item in $STEPS; do
