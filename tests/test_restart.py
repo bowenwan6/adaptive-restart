@@ -44,7 +44,7 @@ class PatRestartLabelTests(unittest.TestCase):
 
 
 class FakeBFBackend:
-    """Yuetong's Backend protocol (budget_forcing/sllm_exp/methods.py), toy behaviour."""
+    """The budget-forcing Backend protocol (budget_forcing/sllm_exp/methods.py), toy behaviour."""
     think_start_id, think_end_id, eos_ids = 151667, 151668, {151645}
 
     def __init__(self, chunk_cls):

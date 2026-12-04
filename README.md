@@ -1,8 +1,8 @@
 # adaptive-restart
 
-Bowen Wang's part of Group 10's SLLM project, *Learning the Value of
-Computation: Counterfactual Action-Value Control for Test-Time Reasoning*
-(Qwen3-14B, thinking mode):
+Part of Group 10's SLLM project, *Learning the Value of Computation:
+Counterfactual Action-Value Control for Test-Time Reasoning* (Qwen3-14B,
+thinking mode):
 
 1. **Adaptive continuation (Re-FORC-style) baseline.** At every 512-token
    checkpoint a small forecaster predicts psi(h): the chance of a correct answer
@@ -11,13 +11,13 @@ Computation: Counterfactual Action-Value Control for Test-Time Reasoning*
    the answer. This is the state-quality baseline the action-value controller
    has to beat (proposal Q2).
 2. **The Restart action.** Start the attempt again within the remaining
-   budget. By default the restart is *informed*: the new attempt's user
-   message shows the earlier reasoning, marked as possibly wrong, with an
-   instruction not to repeat it. Once the new attempt has written its Δ
-   tokens, the earlier reasoning is dropped, and the common finish runs from
-   the prompt plus the new reasoning only. A *fresh* restart (prompt only) is
-   kept as a control. This includes Chen's `run_action` interface for
-   Continue, Restart and Stop, counterfactual labels, and an analysis of when
+   budget, then hand the problem to the team's shared policy, which finishes
+   it. By default the restart is *informed*: the new attempt's user message
+   shows the earlier reasoning, marked as possibly wrong, with an instruction
+   not to repeat it. The shared policy then gets the original prompt plus the
+   new reasoning only; the earlier reasoning is dropped, and its tokens stay
+   charged. A *fresh* restart (prompt only) is kept as a control. This part
+   also has counterfactual Restart labels from PAT and an analysis of when
    restarting beats continuing.
 
 Other method owners keep their own repositories. This one is the
@@ -47,10 +47,11 @@ Each cell is accuracy / mean charged tokens:
 | 8192 | 66.5% | 90.0% / 2,620 | 94.8% / 1,360 | 89.5% / 2,333 | 86.0% / 1,516 |
 
 - **Forcing an answer at the budget matters most.** Under the team protocol a
-  trace that is cut off abstains, so 2048 tokens give 37.5%. Muyun's HF
-  Single 1×2048 run on the same slice gets 36/100 under v4 (44/100 under v5;
-  [her report](https://github.com/muyun-yang/self-consistency/blob/main/results/reports/SELF_CONSISTENCY_QWEN3_14B_RESULTS.md)),
-  so the vLLM and HF backends agree.
+  trace that is cut off abstains, so 2048 tokens give 37.5%. The HF Single
+  1×2048 run of the self-consistency repository on the same slice gets
+  36/100 under v4 (44/100 under v5; its
+  `results/reports/SELF_CONSISTENCY_QWEN3_14B_RESULTS.md`), so the vLLM and HF
+  backends agree.
 - **Stopping earlier has room.** The oracle stops at the first checkpoint
   whose forced answer is right. From 2K to 8K it is 4–5 points above the
   forced answer with 52–61% of its tokens.
@@ -89,39 +90,60 @@ Each cell is accuracy / mean charged tokens:
   rises from 4.7% to 6.7%.
 - Continue's label is a single sample and Restart's a mean of 3, so both are
   noisy.
-- This is the fresh Restart, valued from PAT. The informed Restart is
-  measured directly in the action module below.
+- This is the fresh Restart, valued from PAT. The informed Restart was
+  measured directly in the 2026-11-10 action run below.
 
-## Action module (Chen's diagram, 2026-11-10)
+## Restart action and the shared policy
 
-`adaptive_restart/actions.py` implements the team diagram "Action 模块内部工作流程"
-for Continue, Restart and Stop; Branch is Muyun's. Details are in
-[docs/CHEN_ACTIONS.md](docs/CHEN_ACTIONS.md).
+`adaptive_restart/actions.py` implements Restart under the team's action
+contract. Details are in [docs/RESTART_ACTION.md](docs/RESTART_ACTION.md).
 
 ```python
-from adaptive_restart.actions import ActionProtocol, run_action
-outcome = run_action(backend, state, "restart", ActionProtocol(), seed=0, finish="answer_now")
+from adaptive_restart.actions import run_action
+
+outcome = run_action(backend, state, action="restart", protocol={"delta": 512},
+                     shared_policy=shared_policy, seed=0)
 ```
 
-- Each call runs one action phase of at most Δ new thinking tokens, then the
-  common finish (`answer_now` or `think_to_budget`), and returns one outcome.
-- Every generated or inserted token is charged. C + action + finish ≤ B is
-  checked for every outcome, and the input state is checked unchanged.
+- **The action does not answer.** It runs one action stage, then calls the
+  shared policy, `shared_policy(state, backend, *, max_new_tokens, seed)`,
+  with the original problem plus the new reasoning and all the budget that
+  is left. The outcome's answer is the shared policy's.
+- **The shared policy's prompt is not part of this repository.** Restart
+  calls it, checks what it returns and charges its tokens.
+- **Δ caps the whole action stage, inserted note included.** The stage
+  samples freely: it stops at EOS or at the cap, not at `</think>`, and is
+  never filled to length. What it leaves goes to the shared policy.
+- **Before the handoff, the earlier reasoning H and the note are dropped.**
+  Their tokens stay charged.
+- **The outcome holds the final answer, the costs of the whole call and
+  content-free stage summaries.** No reasoning text or token IDs.
+- **One backend.** The action and the shared policy use the backend the
+  controller passes: the Transformers backend of either teammate repository,
+  or this repository's SGLang or vLLM engine.
 
-| Action | Action phase sees | Common finish sees |
+| Phase | Context | Charged |
 |---|---|---|
-| Continue | P + H | P + H + new reasoning |
-| Restart (informed, default) | P, with H and a note inside the user turn | P + new reasoning |
-| Restart (fresh) | P | P + new reasoning |
-| Stop | (no action phase) | P + H |
+| Restart, informed (default) | P, with H and a note inside the user turn | note (inserted) + new reasoning (generated) |
+| Restart, fresh | P | new reasoning |
+| Shared policy | P + new reasoning | what it reports |
 
-- Restart's note is charged as inserted tokens. H is already in C, so it is
-  not charged again.
-- Since 2026-11-11 the finish drops H and the note.
-  `ActionProtocol(restart_finish_keeps_earlier=True)` (collector flag
-  `--restart-finish-keeps-earlier`) keeps them, as the 2026-11-10 run did.
+Budget example, B = 4096 and Δ = 512 (the note is 70 Qwen3 tokens):
 
-### Results (2026-11-10, run before the finish dropped H)
+| | Tokens | Spent after it |
+|---|---:|---:|
+| Before the action (C) | 1,024 | 1,024 |
+| Restart note (inserted) | 70 | 1,094 |
+| New reasoning (at most) | 442 | 1,536 |
+| Left for the shared policy (at least) | 2,560 | |
+
+### Earlier results (2026-11-10, built-in finish)
+
+These come from the earlier protocol: each action answered on its own right
+after the action phase (a built-in finish that forced `</think>\n\n`), and
+that finish still saw H. They are not comparable with the shared-policy
+contract and will be rerun once the shared policy exists. The code of that
+run is at commit `aabd799`.
 
 Setup:
 - Qwen3-14B on one RADIX H200 with SGLang.
@@ -138,17 +160,15 @@ Mean charged tokens are in brackets:
 | 1024 | 226 | 67.5% (2,024) | **72.5%** (1,992) | 63.4% (2,112) | 64.8% (1,572) |
 | 2048 | 137 | 62.1% (3,199) | **70.5%** (3,051) | 43.8% (3,299) | 55.3% (2,738) |
 
-- **Informed Restart wins at every cut point.** It beats Continue by 4.9–8.4
+- **Informed Restart won at every cut point.** It beat Continue by 4.9–8.4
   points, fresh Restart by 8.2–26.7 and Stop by 6.9–15.2. All
   problem-clustered bootstrap 95% CIs exclude 0.
-- **These numbers need a rerun.** In this run the finish still saw H. The
-  action phase is the same under the new default, but the finish context is
-  not, so the table does not yet describe the current Restart.
 - **Forcing `</think>\n\n` is unreliable.** The model often keeps reasoning
   after it, and 20–33% of answers are cut off before they finish (by the
   1,024-token cap or by the budget). Every action is affected, so the
-  comparison is fair but absolute accuracy is low. The PAT forcing
-  (`</think>\n\nFinal answer:`, at most 48 tokens) is the proposed fix.
+  comparison is fair but absolute accuracy is low. Under the new contract,
+  how to answer is the shared policy's choice; the PAT forcing
+  (`</think>\n\nFinal answer:`, at most 48 tokens) is one option.
 - The raw run stays out of git. `scripts/compare_action_runs.py` and
   `scripts/bootstrap_action_diffs.py` rebuild the tables from graded outcomes.
 
@@ -178,9 +198,9 @@ This one dataset is enough for:
   sha256-checked.
 - Grading uses `self_consistency`'s scorer through `scoring.TeamScorer`, and
   `grade.json` records its `evaluation_version`. The 2026-11-08 runs were
-  graded with v4 (`math500-v4-coordinate-spans`, `1f4e87d`). Muyun's main has
-  used v5 (`math500-v5-wrapped-labels`) since
-  [self-consistency#1](https://github.com/muyun-yang/self-consistency/pull/1).
+  graded with v4 (`math500-v4-coordinate-spans`, `1f4e87d`). The
+  self-consistency main branch has used v5 (`math500-v5-wrapped-labels`)
+  since its PR #1.
 - Restart validates states and builds `Result`s with
   `budget_forcing/sllm_exp/methods.py`.
 
@@ -200,13 +220,14 @@ hashes.
 | `adaptive_restart/features.py` | Online features at a checkpoint (tested for no lookahead) |
 | `adaptive_restart/forecaster.py` | psi(h \| s) labels, numpy model, CV metrics (AUROC, ECE) |
 | `adaptive_restart/policy.py` | Rules (fixed, oracle, confidence/DEER-like, forecast/Re-FORC) and replay |
-| `adaptive_restart/restart.py` | `restart_from_state` (Yuetong's Continue interface, fresh Restart) and PAT-derived Restart values |
-| `adaptive_restart/actions.py` | Chen's `run_action`: Continue, Restart (informed or fresh), Stop, and the common finish |
+| `adaptive_restart/restart.py` | `restart_from_state` (the budget-forcing Continue interface, fresh Restart) and PAT-derived Restart values |
+| `adaptive_restart/actions.py` | `run_action`: Restart (informed or fresh), then the shared policy |
+| `adaptive_restart/action_backends.py` | The three backend shapes Restart accepts, behind one interface |
 | `adaptive_restart/sglang_engine.py` | Engine over a running SGLang server, with exact input IDs |
-| `adaptive_restart/{collect_actions,grade_outcomes}.py` | Shared states and action outcomes; offline grades in a separate file |
+| `adaptive_restart/{collect_actions,grade_outcomes}.py` | Shared states from PAT; offline grades of the 2026-11-10 action outcomes |
 | `adaptive_restart/{collect_pat,grade,inspect_run,evaluate}.py` | Command-line entry points |
 | `configs/qwen3_14b.json` | Default protocol. `model_revision` is null here, so pass `--revision` (as `scripts/radix/` does) |
-| `scripts/` | GPU-day commands; `plot_readme_figures.py` draws `docs/figures/`; `compare_action_runs.py` and `bootstrap_action_diffs.py` compare graded action runs |
+| `scripts/` | GPU-day commands; `plot_readme_figures.py` draws `docs/figures/`; `compare_action_runs.py` and `bootstrap_action_diffs.py` compare graded 2026-11-10 action runs |
 
 ## Setup
 
@@ -221,10 +242,16 @@ python -m unittest discover -s tests -t . -v
 Tests that need the teammates' repos skip unless the repos are checked out
 next to this one, or found through `SC_REPO=/path/to/self_consistency` and
 `BF_REPO=/path/to/budget_forcing`. With both present, the suite:
-- accepts the v4 or v5 scorer, re-grades Muyun's archived 0.6B Single CSV and
-  expects zero mismatches (v5 leaves those grades unchanged);
-- checks `restart_from_state` against Yuetong's real state validator and
-  `Result`.
+- accepts the v4 or v5 scorer, re-grades the self-consistency repository's
+  archived 0.6B Single CSV and expects zero mismatches (v5 leaves those
+  grades unchanged);
+- checks `restart_from_state` against the budget-forcing repository's real
+  state validator and `Result`;
+- reads both repositories' backend source and checks that the Restart
+  adapters call `continue_from_state` and `HFBackend.generate` as defined
+  there.
+
+The scorer tests also need `math-verify` (in `requirements-cpu.txt`).
 
 GPU (Linux + CUDA, Qwen3-14B BF16 needs at least 40 GB; an 80 GB card is the
 target):
@@ -278,8 +305,8 @@ problem list or engine is refused, so use a new `--output` instead.
 
 ## Team interface: Restart
 
-Chen's interface is `run_action` (see the action module above). The older
-interface, matching Yuetong's Continue, runs the fresh Restart:
+The controller calls `run_action` (see the Restart action above). The older
+interface, matching the budget-forcing Continue, runs the fresh Restart:
 
 ```python
 from adaptive_restart.restart import restart_from_state
@@ -293,16 +320,20 @@ results = restart_from_state(backend, state, budget=2048, action_tokens=512, see
 - `Result.output_ids` is the **new trace only**; the discarded prefix is in
   `events[0]`. So `charged_tokens == len(prefix) + len(output_ids)`.
 
-## Status (2026-11-11)
+## Status (2026-12-04)
 
-- **Tested on CPU (56 tests):**
+- **Tested on CPU (70 tests, with both teammate repositories at the
+  CACTest pins):**
   - protocol and data loading, checked against the pinned MATH-500 file and
-    Muyun's archived problem IDs;
+    the self-consistency repository's archived problem IDs;
   - PAT collection logic;
   - features, forecaster, replay accounting;
-  - Restart, both versions;
-  - the action module: budget invariant, unchanged input state, the action
-    and finish contexts of every action, infeasible cases;
+  - the fresh Restart interface (`restart_from_state`);
+  - the Restart action: Δ including the note, free generation, the handoff
+    (P + new reasoning only), the shared-policy checks, budget invariant,
+    unchanged input state and the edge cases;
+  - the three backend adapters, including the teammates' real backend
+    signatures;
   - the command-line entry points end to end.
 - **First GPU run (2026-11-08, RADIX 1× H200, vLLM 0.33.0, Qwen3-14B
   `40c069824f42`):**
@@ -312,16 +343,15 @@ results = restart_from_state(backend, state, budget=2048, action_tokens=512, see
   - Evaluation summaries and the Pareto figure are in
     `results/eval_v1_short/` (logistic) and `results/eval_v1_short_mlp32/`.
     The per-state Restart CSVs and the raw runs stay out of git.
-- **Action-module run (2026-11-10, RADIX 1× H200, SGLang):** 23,196
-  outcomes on 657 dev states (results above). Restart's finish changed
-  afterwards, so the informed-Restart cells need a rerun.
+- **Action run (2026-11-10, RADIX 1× H200, SGLang):** 23,196 outcomes on
+  657 dev states under the earlier built-in finish (results above).
 - **Not built yet:**
+  - a rerun of Restart under the shared-policy contract, once the shared
+    policy is written;
   - hidden-state (penultimate-layer) features, which bring this closer to
     Re-FORC;
   - a live online runner for the adaptive policy;
-  - GSM8K and AIME loaders;
-  - a rerun of the action module with the new Restart finish and the
-    `Final answer:` forcing.
+  - GSM8K and AIME loaders.
 
 ## Contributing
 

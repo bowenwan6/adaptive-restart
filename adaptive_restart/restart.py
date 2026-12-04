@@ -3,7 +3,7 @@
 Two implementations.
 
 1. ``restart_from_state`` -- the team interface, for the K-rollout
-   counterfactual dataset. It mirrors Yuetong's ``continue_from_state``
+   counterfactual dataset. It mirrors the budget-forcing ``continue_from_state``
    (budget_forcing/sllm_exp/methods.py) exactly: same state validation,
    same ``budget`` semantics (it caps each outcome, the discarded prefix
    included), same ``Result`` type and event layout. By design:

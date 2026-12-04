@@ -1,4 +1,4 @@
-"""Grade Chen-format outcomes offline and summarise them (CPU; the only place gold is read).
+"""Grade 2026-11-10 action outcomes offline and summarise them (CPU; the only place gold is read).
 
     python -m adaptive_restart.grade_outcomes <run dir> --problems <problems.jsonl with gold> ...
 
