@@ -57,7 +57,7 @@ case "$STEP" in
     "$PY" -m adaptive_restart.collect_pat --split test \
       --problems-file "$IN/shared_baseline_train200_v1/problems.jsonl" --revision "$REV" \
       --engine sglang --sglang-url "$URL" --logprob-mode "$MODE" \
-      --wave 400 --probe-group 100 --output "$OUT/pat_train200" 2>&1 | tee -a "$OUT/collect.log"
+      --wave ${WAVE:-200} --probe-group 100 --output "$OUT/pat_train200" 2>&1 | tee -a "$OUT/collect.log"
     ;;
   grade)
     "$PY" -m adaptive_restart.grade "$OUT/pat_train200" --sc-repo "$SC" 2>&1 | tee -a "$OUT/grade.log"

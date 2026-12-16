@@ -139,7 +139,9 @@ def collect(engine: Engine, problems, protocol: Protocol, *, wave: int = 128,
     force_ids, after_ids = check_forcing(engine, protocol)
     prompts = {p.uid: engine.prompt_ids(p.question) for p in problems}
     skip = set(skip)
-    todo = [(p, j) for p in problems for j in range(protocol.trajectories_per_problem)
+    # j-major: the first waves give every problem one trajectory (j = 0) before any gets a second,
+    # so a run cut short by time still covers all problems once.
+    todo = [(p, j) for j in range(protocol.trajectories_per_problem) for p in problems
             if (p.uid, j) not in skip]
     collected: list[Trajectory] = []
     for start in range(0, len(todo), wave):
