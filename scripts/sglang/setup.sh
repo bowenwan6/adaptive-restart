@@ -13,6 +13,11 @@ if [ ! -x "$ENV/bin/python" ]; then
   "$ENV/bin/python" -m pip install -q --upgrade pip
   "$ENV/bin/python" -m pip install -q "sglang[all]" numpy "math-verify[antlr4_13_2]==0.9.0"
 fi
+# SGLang builds some kernels on first use and links them with -L$CUDA_HOME/lib64 -lcudart; the pip
+# CUDA wheel has only lib/libcudart.so.13, so add the unversioned name and a lib64 alias.
+CU="$("$ENV/bin/python" -c 'import nvidia; print(list(nvidia.__path__)[0])')/cu13"
+[ -e "$CU/lib/libcudart.so" ] || ln -s libcudart.so.13 "$CU/lib/libcudart.so"
+[ -e "$CU/lib64" ] || ln -s lib "$CU/lib64"
 "$ENV/bin/python" - <<PYEOF
 from huggingface_hub import snapshot_download
 print(snapshot_download("Qwen/Qwen3-14B", revision="$REV"))
