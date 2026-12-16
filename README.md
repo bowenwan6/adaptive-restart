@@ -23,6 +23,47 @@ thinking mode):
 Other method owners keep their own repositories. This one is the
 `adaptive_restart` submodule of `CACTest`.
 
+## Shared train200 baseline (replay, 2026-12-16)
+
+Qwen3-14B on the team's `shared_baseline_train200_v1`: 200 MATH train
+problems, each asked from its original prompt, 4 trajectories per problem.
+PAT was collected through an SGLang 0.5.21 server on one RADIX H100 and
+graded with the self-consistency v5 scorer (`fe06b31`). The adaptive rule
+uses the forecaster frozen from the 2026-11-08 run
+(`results/eval_v1_short/forecaster.json`, trained on the 300 dev problems,
+none of them in train200); nothing is refit. This is a **replay** of the
+stored trajectories: it gives accuracy and charged tokens, not latency.
+
+Accuracy / mean charged tokens, `--answer-mode natural`, first trajectory of
+each problem (j = 0):
+
+| Method | B = 1024 | B = 2048 | B = 4096 |
+|---|---:|---:|---:|
+| Single, natural end (no forced answer) | 11.0% / 994 | 38.5% / 1,733 | 62.0% / 2,602 |
+| Forced answer at B | 68.5% / 938 | 79.5% / 1,682 | 85.0% / 2,580 |
+| Adaptive, λ = 0 (team setting) | 63.0% / 755 | 75.0% / 1,449 | 83.5% / 2,331 |
+| Adaptive, λ = 1e-4 | 62.5% / 739 | 73.0% / 1,217 | 78.5% / 1,550 |
+| Oracle stop (upper bound) | 71.0% / 712 | 85.0% / 969 | 91.0% / 1,218 |
+
+- Adaptive (λ = 0) is 5.5, 4.5 and 1.5 points below forcing the answer at
+  B, and charges 19.5%, 13.9% and 9.7% fewer tokens. Its charged tokens
+  include its probes (5, 24 and 47 on average).
+- Single follows the team protocol: the model's own answer if it ends
+  within B, otherwise no answer (it answers 12%, 42% and 66.5% of the
+  problems). Most of the gain over Single comes from forcing an answer at
+  the budget.
+- The replay uses only the first probe sample at each checkpoint for
+  features, decisions, the answer and cost, as one online probe would.
+- Averaged over all 4 trajectories, no cell moves by more than 1.6 points.
+  `--answer-mode short` (every stop graded by the forced one-line answer) is
+  in `results/eval_train200_short/`.
+- Summaries: `results/eval_train200_natural/` and
+  `results/eval_train200_short/`. `pareto_j0.csv` is j = 0 and `pareto.csv`
+  averages the 4 trajectories; `python scripts/summarize_train200.py --eval
+  results/eval_train200_natural results/eval_train200_short --out FILE`
+  prints all the tables. The raw run stays out of git; `summary.json`
+  records its hash.
+
 ## Results (first 14B run, 2026-11-08)
 
 Qwen3-14B (BF16, thinking) on MATH-500 indices 10–109, 4 trajectories per
@@ -223,11 +264,11 @@ hashes.
 | `adaptive_restart/restart.py` | `restart_from_state` (the budget-forcing Continue interface, fresh Restart) and PAT-derived Restart values |
 | `adaptive_restart/actions.py` | `run_action`: Restart (informed or fresh), then the shared policy |
 | `adaptive_restart/action_backends.py` | The three backend shapes Restart accepts, behind one interface |
-| `adaptive_restart/sglang_engine.py` | Engine over a running SGLang server, with exact input IDs |
+| `adaptive_restart/sglang_engine.py` | Engine over a running SGLang server: exact input IDs, plus the output logprobs and top-k that PAT needs |
 | `adaptive_restart/{collect_actions,grade_outcomes}.py` | Shared states from PAT; offline grades of the 2026-11-10 action outcomes |
 | `adaptive_restart/{collect_pat,grade,inspect_run,evaluate}.py` | Command-line entry points |
 | `configs/qwen3_14b.json` | Default protocol. `model_revision` is null here, so pass `--revision` (as `scripts/radix/` does) |
-| `scripts/` | GPU-day commands; `plot_readme_figures.py` draws `docs/figures/`; `compare_action_runs.py` and `bootstrap_action_diffs.py` compare graded 2026-11-10 action runs |
+| `scripts/` | GPU-day commands; `plot_readme_figures.py` draws `docs/figures/`; `compare_action_runs.py` and `bootstrap_action_diffs.py` compare graded 2026-11-10 action runs; `sglang/` ran the 2026-12-16 train200 collection, `check_train200_prompts.py` and `check_sglang_logprobs.py` check prompt IDs and logprobs before it, and `summarize_train200.py` prints its tables |
 
 ## Setup
 
@@ -281,8 +322,33 @@ written on the line after the label and an answer written as a sentence.
 `scripts/radix/` holds the scripts that ran the 2026-11-08 queue on a RADIX
 H200 node: environment setup, one step per call, and a deadline-aware queue.
 
+`collect_pat --engine sglang --sglang-url URL` collects PAT through a
+running SGLang server instead of vLLM. The forecaster was trained on vLLM's
+logprobs, which are taken before temperature. Start the server with
+`SGLANG_RETURN_ORIGINAL_LOGPROB=1` to get the same, check it against a
+stored vLLM dev run with `scripts/check_sglang_logprobs.py`, and pass
+`--logprob-mode original`, which goes into the manifest. Without
+`--enable-deterministic-inference` SGLang ignores per-request seeds, so
+samples are independent but a rerun does not repeat them; the manifest
+records `seeded: false`.
+
+`evaluate --forecaster results/eval_v1_short/forecaster.json --test RUN`
+replays a new run with a frozen forecaster: no `--dev`, no refit and no CV.
+Its horizons and protocol hash must match the run's. Every evaluation also
+writes `pareto_j0.csv` (the Pareto table on trajectory 0 only, one run per
+problem) and `outcomes.csv` (one row per trajectory, budget and rule).
+
+`scripts/sglang/` ran the 2026-12-16 train200 collection on a RADIX H100:
+`setup.sh` builds the environment and fetches the pinned weights, and
+`run_train200.sh STEP OUT_DIR` runs one step per call (test, server, check,
+collect, grade, evaluate, pack, stop). The node had no CUDA toolkit, so the
+server step turns DeepGEMM off, compiles kernels with the pip CUDA wheel's
+`nvcc`, and samples with SGLang's PyTorch sampler.
+
 Re-running a collection command resumes it. A changed protocol, code version,
 problem list or engine is refused, so use a new `--output` instead.
+Collection goes trajectory by trajectory (trajectory 0 of every problem
+first), so a run cut short still covers every problem once.
 
 `--fake` runs the whole pipeline with the toy engine (grade it with
 `--scorer exact`). Use it only to check plumbing.
@@ -320,10 +386,12 @@ results = restart_from_state(backend, state, budget=2048, action_tokens=512, see
 - `Result.output_ids` is the **new trace only**; the discarded prefix is in
   `events[0]`. So `charged_tokens == len(prefix) + len(output_ids)`.
 
-## Status (2026-12-04)
+## Status (2026-12-16)
 
-- **Tested on CPU (70 tests, with both teammate repositories at the
-  CACTest pins):**
+- **Tested on CPU (82 tests).** On 2026-12-04 the first 70 passed with both
+  teammate repositories at the CACTest pins. On 2026-12-16 all 82 ran on
+  the train200 node with the self-consistency repository only: 79 passed
+  and the 3 that need budget-forcing were skipped. They cover:
   - protocol and data loading, checked against the pinned MATH-500 file and
     the self-consistency repository's archived problem IDs;
   - PAT collection logic;
@@ -334,7 +402,10 @@ results = restart_from_state(backend, state, budget=2048, action_tokens=512, see
     unchanged input state and the edge cases;
   - the three backend adapters, including the teammates' real backend
     signatures;
-  - the command-line entry points end to end.
+  - the SGLang engine's request bodies and replies: logprobs matched to the
+    generated tokens, stop tokens, and n > 1 expanded and regrouped;
+  - the command-line entry points end to end, including the frozen-forecaster
+    replay.
 - **First GPU run (2026-11-08, RADIX 1× H200, vLLM 0.33.0, Qwen3-14B
   `40c069824f42`):**
   - collected dev 300×4 and MATH-500 10–109 ×4, at about 3,500 tok/s with
@@ -345,12 +416,20 @@ results = restart_from_state(backend, state, budget=2048, action_tokens=512, see
     The per-state Restart CSVs and the raw runs stay out of git.
 - **Action run (2026-11-10, RADIX 1× H200, SGLang):** 23,196 outcomes on
   657 dev states under the earlier built-in finish (results above).
+- **Train200 replay (2026-12-16, RADIX 1× H100, SGLang 0.5.21):**
+  - collected 200×4 trajectories in 27 minutes at about 1,870 generated
+    tok/s, with 86% of prompt tokens served from the prefix cache;
+  - prompt IDs match the shared package's 200/200;
+  - SGLang's logprobs match the vLLM chunk statistics stored for the same
+    dev trajectories (median |Δ| 0.001);
+  - results at the top of this README.
 - **Not built yet:**
   - a rerun of Restart under the shared-policy contract, once the shared
     policy is written;
   - hidden-state (penultimate-layer) features, which bring this closer to
     Re-FORC;
-  - a live online runner for the adaptive policy;
+  - a live online runner for the adaptive policy (the train200 numbers are
+    a replay);
   - GSM8K and AIME loaders.
 
 ## Contributing
