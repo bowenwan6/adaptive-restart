@@ -33,7 +33,14 @@ case "$STEP" in
     ;;
   server)
     if [ "$MODE" = original ]; then
-      export RETURN_ORIGINAL_LOGPROB=1 SGLANG_RETURN_ORIGINAL_LOGPROB=1
+      export SGLANG_RETURN_ORIGINAL_LOGPROB=1      # sampler.py: log_softmax of the logits before temperature
+    fi
+    # DeepGEMM (FP8 / MoE kernels) is not used by a BF16 dense model, and importing it needs a CUDA
+    # toolkit; the pip wheel nvidia/cu13 provides nvcc for any kernel that is compiled on first use.
+    export SGLANG_ENABLE_JIT_DEEPGEMM=0
+    if [ -z "${CUDA_HOME:-}" ]; then
+      CUDA_HOME="$("$PY" -c 'import nvidia; print(list(nvidia.__path__)[0])')/cu13"
+      export CUDA_HOME
     fi
     setsid nohup "$PY" -m sglang.launch_server --model-path Qwen/Qwen3-14B --revision "$REV" \
       --dtype bfloat16 --host 127.0.0.1 --port "$PORT" --context-length 10240 \
