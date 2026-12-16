@@ -81,6 +81,24 @@ class DryRunTests(unittest.TestCase):
                          "restart_values_forced.csv", "restart_values_natural.csv"):
                 self.assertTrue((out / name).exists(), name)
 
+            frozen = tmp / "eval_frozen"                  # the trained model, frozen: no --dev, no CV
+            self.assertEqual(quiet(evaluate.main, ["--forecaster", str(out / "forecaster.json"),
+                                                   "--test", str(graded), "--out", str(frozen),
+                                                   "--lambdas", "0", "--answer-mode", "natural"]), 0)
+            for name in ("pareto.csv", "pareto_j0.csv", "outcomes.csv", "summary.json", "forecaster.json"):
+                self.assertTrue((frozen / name).exists(), name)
+            summary = json.loads((frozen / "summary.json").read_text())
+            self.assertIsNone(summary["cv_metrics"])
+            self.assertEqual(summary["frozen_forecaster"]["path"], str(out / "forecaster.json"))
+            with (frozen / "pareto_j0.csv").open() as handle:
+                j0 = list(csv.DictReader(handle))
+            self.assertTrue(all(int(r["trajectories"]) == int(r["problems"]) for r in j0))
+            with (frozen / "outcomes.csv").open() as handle:
+                outcomes = list(csv.DictReader(handle))
+            self.assertEqual({r["rule"] for r in outcomes}, {"single_natural", "fixed", "oracle", "forecast"})
+            for r in outcomes:
+                self.assertLessEqual(int(r["tokens"]), int(r["budget"]))
+
 
 if __name__ == "__main__":
     unittest.main()

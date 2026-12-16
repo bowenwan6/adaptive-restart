@@ -4,7 +4,13 @@
         --dev runs/pat_dev300/trajectories.graded.jsonl \\
         --test runs/pat_test_10_109/trajectories.graded.jsonl --out results/eval_v1
 
-Writes forecaster.json, cv_metrics.json, pareto.csv (one row per budget x rule),
+    # Frozen forecaster (no training, no CV): only the test file is needed
+    python -m adaptive_restart.evaluate --forecaster results/eval_v1_short/forecaster.json \\
+        --test runs/pat_x/trajectories.graded.jsonl --lambdas 0 --out results/eval_x
+
+Writes forecaster.json, cv_metrics.json (unless frozen), pareto.csv (one row
+per budget x rule), pareto_j0.csv (the same on trajectory j=0 only, one run
+per problem), outcomes.csv (one row per trajectory x budget x rule),
 restart_values_{forced,natural}.csv, restart_summary.json and summary.json.
 Thresholds (lambda, confidence) are swept on the test file for the Pareto
 plot; choose operating points on dev before quoting a single number.
@@ -69,12 +75,32 @@ def pareto_rows(test_trajs, protocol: Protocol, model, lambdas, confidences,
     return rows
 
 
+def outcome_rows(test_trajs, protocol: Protocol, model, lambdas, answer_mode: str = "short") -> list[dict]:
+    rules = [("fixed", None, NeverStop()), ("oracle", None, OracleStop())]
+    rules += [("forecast", lam, ForecastStop(model, lam, protocol)) for lam in lambdas]
+    rows = []
+    for budget in protocol.budgets:
+        for t in test_trajs:
+            entries = [("single_natural", None, single_natural(t, budget))]
+            entries += [(name, param, replay(t, budget, rule, protocol, answer_mode))
+                        for name, param, rule in rules]
+            for name, param, o in entries:
+                rows.append({"uid": t.uid, "j": t.j, "budget": budget, "rule": name, "param": param,
+                             "correct": o.correct, "tokens": o.tokens, "probe_tokens": o.probe_tokens,
+                             "stop_position": o.stop_position, "reason": o.reason})
+    return rows
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Train forecaster, replay rules, Restart tables")
-    parser.add_argument("--dev", type=Path, nargs="+", required=True, help="graded dev trajectories (one or more runs)")
+    parser.add_argument("--dev", type=Path, nargs="*", default=[],
+                        help="graded dev trajectories (one or more runs); not needed with --forecaster")
+    parser.add_argument("--forecaster", type=Path,
+                        help="frozen forecaster.json: no training and no CV on --dev")
     parser.add_argument("--test", type=Path, required=True, help="graded test trajectories")
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--protocol", type=Path, help="default: manifest.json next to the first --dev")
+    parser.add_argument("--protocol", type=Path,
+                        help="default: manifest.json next to the first --dev, else next to --test")
     parser.add_argument("--hidden", type=int, default=0, help="0 = logistic, >0 = MLP width")
     parser.add_argument("--folds", type=int, default=5)
     parser.add_argument("--lambdas", default="0,1e-5,3e-5,1e-4,3e-4,1e-3")
@@ -82,24 +108,43 @@ def main(argv=None) -> int:
     parser.add_argument("--answer-mode", choices=["short", "natural"], default="short",
                         help="answer of a trace that closes </think> itself (see policy.replay)")
     args = parser.parse_args(argv)
+    if not args.dev and args.forecaster is None:
+        parser.error("--dev is required unless --forecaster is given")
 
-    protocol = _protocol_for(args.dev[0], args.protocol)
+    protocol = _protocol_for(args.dev[0] if args.dev else args.test, args.protocol)
     for path in [*args.dev[1:], args.test]:
         if (path.parent / "manifest.json").exists() and _protocol_for(path, None).hash() != protocol.hash():
             raise SystemExit(f"{path} used a different protocol")
-    dev = [t for path in args.dev for t in read_jsonl(path)]
     test = read_jsonl(args.test)
     args.out.mkdir(parents=True, exist_ok=True)
 
-    X, Y, M, groups, _ = build_examples(dev, protocol)
-    cv = cross_validate(X, Y, M, groups, k=args.folds, hidden=args.hidden)
-    model = Forecaster(hidden=args.hidden).fit(X, Y, M)
+    if args.forecaster is not None:
+        model = Forecaster.load(args.forecaster)
+        if tuple(model.horizons) != tuple(HORIZONS):
+            raise SystemExit(f"frozen forecaster horizons {model.horizons} != {HORIZONS}")
+        trained = args.forecaster.parent / "summary.json"      # written when it was trained
+        if trained.exists():
+            trained_hash = json.loads(trained.read_text(encoding="utf-8")).get("protocol_hash")
+            if trained_hash and trained_hash != protocol.hash():
+                raise SystemExit(f"forecaster was trained under protocol {trained_hash}, "
+                                 f"test uses {protocol.hash()}")
+        cv, n_dev = None, None
+    else:
+        dev = [t for path in args.dev for t in read_jsonl(path)]
+        X, Y, M, groups, _ = build_examples(dev, protocol)
+        cv = cross_validate(X, Y, M, groups, k=args.folds, hidden=args.hidden)
+        model = Forecaster(hidden=args.hidden).fit(X, Y, M)
+        n_dev = int(len(X))
+        (args.out / "cv_metrics.json").write_text(json.dumps(cv, indent=2), encoding="utf-8")
     model.save(args.out / "forecaster.json")
-    (args.out / "cv_metrics.json").write_text(json.dumps(cv, indent=2), encoding="utf-8")
 
-    rows = pareto_rows(test, protocol, model, _floats(args.lambdas), _floats(args.confidences),
-                       args.answer_mode)
+    lambdas, confidences = _floats(args.lambdas), _floats(args.confidences)
+    rows = pareto_rows(test, protocol, model, lambdas, confidences, args.answer_mode)
     _write_csv(args.out / "pareto.csv", rows)
+    rows_j0 = pareto_rows([t for t in test if t.j == 0], protocol, model, lambdas, confidences,
+                          args.answer_mode)
+    _write_csv(args.out / "pareto_j0.csv", rows_j0)
+    _write_csv(args.out / "outcomes.csv", outcome_rows(test, protocol, model, lambdas, args.answer_mode))
 
     restart = {}
     for finish in ("forced", "natural"):
@@ -113,11 +158,13 @@ def main(argv=None) -> int:
         "answer_mode": args.answer_mode,
         "inputs": {"dev": [{"path": str(p), "sha256": _sha256(p)} for p in args.dev],
                    "test": {"path": str(args.test), "sha256": _sha256(args.test)}},
-        "dev_examples": int(len(X)), "horizons": list(HORIZONS), "hidden": args.hidden,
+        "frozen_forecaster": ({"path": str(args.forecaster), "sha256": _sha256(args.forecaster)}
+                              if args.forecaster is not None else None),
+        "dev_examples": n_dev, "horizons": list(HORIZONS), "hidden": model.hidden,
         "cv_metrics": cv, "restart": restart,
     }
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    print(json.dumps({"dev_examples": int(len(X)), "pareto_rows": len(rows), "cv": cv}, indent=2))
+    print(json.dumps({"dev_examples": n_dev, "pareto_rows": len(rows), "cv": cv}, indent=2))
     return 0
 
 
