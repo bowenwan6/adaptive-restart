@@ -16,6 +16,7 @@ STEP=$1
 OUT=$2
 ENV=${AR_ENV:-$HOME/ar_env}
 PY="$ENV/bin/python"
+export PATH="$ENV/bin:$PATH"        # ninja (SGLang compiles some kernels on first use)
 export HF_HOME=${HF_HOME:-$HOME/hf}
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 IN=${AR_IN:-$HOME/ar_in}
@@ -42,6 +43,7 @@ case "$STEP" in
       CUDA_HOME="$("$PY" -c 'import nvidia; print(list(nvidia.__path__)[0])')/cu13"
       export CUDA_HOME
     fi
+    export PATH="$CUDA_HOME/bin:$PATH"
     setsid nohup "$PY" -m sglang.launch_server --model-path Qwen/Qwen3-14B --revision "$REV" \
       --dtype bfloat16 --host 127.0.0.1 --port "$PORT" --context-length 10240 \
       --mem-fraction-static 0.85 > "$OUT/server_$MODE.log" 2>&1 < /dev/null &
