@@ -56,7 +56,9 @@ def main(argv=None) -> int:
     parser.add_argument("--eval", type=Path, nargs="+", required=True)
     parser.add_argument("--sc-results", type=Path)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--budgets", default="1024,2048,4096", help="budgets to show (the team's three)")
     args = parser.parse_args(argv)
+    wanted = {int(b) for b in args.budgets.split(",") if b.strip()}
 
     out, data = [], {}
     for directory in args.eval:
@@ -64,7 +66,7 @@ def main(argv=None) -> int:
         for name, label in (("pareto_j0.csv", "one run per problem (j = 0)"),
                             ("pareto.csv", "mean over all runs of each problem")):
             rows = _read(directory / name)
-            budgets = sorted({int(r["budget"]) for r in rows})
+            budgets = sorted({int(r["budget"]) for r in rows} & wanted)
             n = rows[0]["problems"], rows[0]["trajectories"]
             out.append(f"## answer mode {summary['answer_mode']}, {label}: "
                        f"{n[0]} problems, {n[1]} trajectories")
