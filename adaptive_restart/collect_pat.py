@@ -1,10 +1,15 @@
-"""Collect probe-annotated trajectories (PAT) with vLLM, or with the toy engine (--fake).
+"""Collect probe-annotated trajectories (PAT) with vLLM, an SGLang server, or the toy engine (--fake).
 
     # MATH train dev set (forecaster training, threshold selection)
     python -m adaptive_restart.collect_pat --split dev --num-problems 100 --output runs/pat_dev100
     # MATH-500 evaluation slice used by the team (indices 10-109)
     python -m adaptive_restart.collect_pat --split test --start-index 10 --num-problems 100 \\
         --math500-jsonl ../budget_forcing/math500_test.jsonl --output runs/pat_test_10_109
+
+    # Any problems.jsonl through a running SGLang server (check its logprobs first:
+    # scripts/check_sglang_logprobs.py)
+    python -m adaptive_restart.collect_pat --split test --problems-file problems.jsonl \\
+        --engine sglang --sglang-url http://127.0.0.1:30000 --output runs/pat_x
 
 Output directory: manifest.json, problems.jsonl, trajectories.jsonl (appended
 per wave), pip_freeze.txt, run_stats.json. Re-running the same command
@@ -49,6 +54,13 @@ def parse_args(argv=None):
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.90)
     parser.add_argument("--max-num-seqs", type=int)
     parser.add_argument("--fake", action="store_true", help="CPU dry run with the toy engine")
+    parser.add_argument("--engine", choices=["vllm", "sglang"], default="vllm")
+    parser.add_argument("--sglang-url", default="http://127.0.0.1:30000")
+    parser.add_argument("--sglang-batch", type=int, default=32, help="requests per POST")
+    parser.add_argument("--sglang-workers", type=int, default=16, help="concurrent POSTs")
+    parser.add_argument("--logprob-mode", default="unchecked",
+                        help="SGLang: logprob semantics found by scripts/check_sglang_logprobs.py "
+                             "(recorded in the manifest)")
     args = parser.parse_args(argv)
     if args.problems_file is None and not args.num_problems:
         parser.error("--num-problems is required unless --problems-file is given")
@@ -81,9 +93,13 @@ def main(argv=None) -> int:
                                        max_think_tokens=args.max_think)
     template = load_prompt_template()
     problems = load_problems(args)
-    engine_info = {"name": "fake" if args.fake else "vllm", "max_model_len": args.max_model_len,
-                   "gpu_memory_utilization": args.gpu_memory_utilization,
-                   "max_num_seqs": args.max_num_seqs}
+    if args.engine == "sglang" and not args.fake:
+        engine_info = {"name": "sglang", "batch": args.sglang_batch, "workers": args.sglang_workers,
+                       "seeded": False, "logprob_mode": args.logprob_mode}
+    else:
+        engine_info = {"name": "fake" if args.fake else "vllm", "max_model_len": args.max_model_len,
+                       "gpu_memory_utilization": args.gpu_memory_utilization,
+                       "max_num_seqs": args.max_num_seqs}
 
     out = args.output
     out.mkdir(parents=True, exist_ok=True)
@@ -110,6 +126,13 @@ def main(argv=None) -> int:
     if args.fake:
         from .fake import FakeEngine
         engine = FakeEngine(protocol, template, {p.question: p.gold for p in problems})
+    elif args.engine == "sglang":
+        from .sglang_engine import SGLangEngine
+        engine = SGLangEngine(args.sglang_url, protocol.model_name, revision=protocol.model_revision,
+                              temperature=protocol.temperature, top_p=protocol.top_p,
+                              top_k=protocol.top_k, template=template, batch=args.sglang_batch,
+                              workers=args.sglang_workers, protocol=protocol,
+                              logprob_mode=args.logprob_mode)
     else:
         from .engine import VLLMEngine
         engine = VLLMEngine(protocol, template, max_model_len=args.max_model_len,
@@ -129,7 +152,7 @@ def main(argv=None) -> int:
         "natural_end_rate": sum(t.ended for t in new) / len(new) if new else None,
         "mean_think_tokens": sum(t.think_len for t in new) / len(new) if new else None,
         "missing_think_start": sum(not t.has_think_start for t in new),
-        "engine_stats": getattr(engine, "stats", None),   # vLLM: prompt vs prefix-cached tokens
+        "engine_stats": getattr(engine, "stats", None),   # prompt vs prefix-cached tokens
     }
     (out / "run_stats.json").write_text(json.dumps(stats, indent=2), encoding="utf-8")
     print(json.dumps(stats, indent=2))
